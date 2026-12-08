@@ -321,7 +321,8 @@ python scripts/check_version.py  # заголовки Version: збігають�
 
 Фазери запускаються окремо, руками (у CI їх немає): вони подають згенеровані
 дані на код, що розбирає відповіді СЕДО й агента, вивід `pkcs11-tool`,
-конфіг, PIN-файли та Fiddler-записи. Докладно — `fuzz/README.md`.
+відповіді модуля PKCS#11 (фейковий PyKCS11), конфіг, PIN-файли та
+Fiddler-записи. Докладно — `fuzz/README.md`.
 
 ```bash
 pip install ".[test,fuzz]"       # Hypothesis

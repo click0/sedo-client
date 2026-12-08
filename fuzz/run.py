@@ -28,6 +28,7 @@ HARNESSES = {
     "client": "SEDO responses, 'next' links, document ids, the whole CLI → sedo/client.py",
     "iit": "IIT agent replies, an agent that quotes the request → sedo/iit_client.py",
     "opensc": "pkcs11-tool output, exit codes and files → sedo/opensc_signer.py",
+    "pykcs11": "a fake PyKCS11 1.5.21: tokens, objects, CKR_* errors → sedo/pkcs11_signer.py, virtual_signer.py",
     "config": "config files and PIN files as editors save them → sedo/config.py",
     "report": "summaries, bot tokens, transport errors → sedo/telegram_report.py",
     "pe": "mutated PE images → sedo/check.py, scripts/iit_inventory.py",
