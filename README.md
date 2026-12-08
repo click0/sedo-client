@@ -324,7 +324,8 @@ python scripts/check_version.py  # Version: headers match pyproject
 
 The fuzz harnesses are run separately, by hand (they are not in CI): they feed
 generated data to the code that parses SEDO and agent responses, `pkcs11-tool`
-output, config and PIN files and Fiddler captures. Details: `fuzz/README.md`
+output, what a PKCS#11 module hands back (a fake PyKCS11), config and PIN files
+and Fiddler captures. Details: `fuzz/README.md`
 (in Ukrainian).
 
 ```bash
