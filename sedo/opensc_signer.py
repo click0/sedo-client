@@ -10,6 +10,7 @@ Year:     2025-2026
 """
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -107,6 +108,18 @@ def select_cert_id(objects: list[dict], fallback: str = "01") -> str:
     return signing[0]["id"]
 
 
+# The PIN travels to pkcs11-tool in this variable, set for that child alone.
+_PIN_VAR = "SEDO_PKCS11_TOOL_PIN"
+# `--pin env:NAME` came with util_get_pin() in OpenSC 0.15.0 (2015). An older
+# pkcs11-tool takes "env:NAME" for the PIN itself: CKR_PIN_INCORRECT, one of the
+# 15 attempts of an Almaz-1K on every call. So the tool is asked nothing that
+# could reach the token: its file is searched for the string literal the
+# feature compares with. The literal is in tools/util.c, linked into
+# pkcs11-tool itself on every platform, and nowhere in the sources of 0.14
+# (checked on the sources of 0.13–0.27 and on built 0.14, 0.15 and 0.25).
+_ENV_PIN_MARK = b"env:\0"
+
+
 class OpenSCNotFound(Exception):
     """pkcs11-tool.exe не знайдено."""
 
@@ -166,6 +179,7 @@ class OpenSCSigner:
         # PKCS#11 slot id (what --list-slots shows in brackets); None = the
         # first slot with a token, pkcs11-tool's own default.
         self._slot = slot
+        self._env_pin: Optional[bool] = None          # see pin_through_env()
 
         if not Path(module_path).exists():
             raise FileNotFoundError(f"PKCS#11 module not found: {module_path}")
@@ -188,10 +202,28 @@ class OpenSCSigner:
             f"{cls.DEFAULT_PKCS11_TOOL_PATHS}"
         )
 
-    def _run(self, args: list, input_data: Optional[bytes] = None,
-             timeout: float = 30.0) -> subprocess.CompletedProcess:
+    def pin_through_env(self) -> bool:
         """
-        Виклик pkcs11-tool із прапорами --module і, коли слот задано, --slot.
+        True when this pkcs11-tool reads the PIN from an environment variable.
+
+        False for one older than 0.15 and for anything that is not the tool
+        itself (a Chocolatey shim, a wrapper script): the PIN then goes on the
+        command line as before, where other local users can see it.
+        """
+        if self._env_pin is None:
+            try:
+                self._env_pin = _ENV_PIN_MARK in Path(self._tool).read_bytes()
+            except OSError as e:
+                log.debug("Cannot read %s: %s", self._tool, e)
+                self._env_pin = False
+        return self._env_pin
+
+    def _run(self, args: list, input_data: Optional[bytes] = None,
+             timeout: float = 30.0, login: bool = False) -> subprocess.CompletedProcess:
+        """
+        Виклик pkcs11-tool із прапорами --module і, коли слот задано, --slot;
+        з ``login`` — ще й вхід із PIN: через змінну дочірнього процесу, а де
+        pkcs11-tool цього не вміє — у командному рядку.
 
         Без --slot pkcs11-tool бере перший слот із токеном: з двома токенами
         PIN другого йшов на перший і витрачав його спробу.
@@ -199,6 +231,12 @@ class OpenSCSigner:
         cmd = [self._tool, "--module", self._module]
         if self._slot is not None and "--list-slots" not in args:
             cmd += ["--slot", str(self._slot)]
+        extra = {}
+        if login and self.pin_through_env():
+            cmd += ["--login", "--pin", f"env:{_PIN_VAR}"]
+            extra["env"] = {**os.environ, _PIN_VAR: self._pin}
+        elif login:
+            cmd += ["--login", "--pin", self._pin]
         cmd += args
         safe_cmd = [("***" if i > 0 and cmd[i - 1] == "--pin" else a)
                     for i, a in enumerate(cmd)]
@@ -213,7 +251,7 @@ class OpenSCSigner:
         timed_out = None
         try:
             result = subprocess.run(cmd, input=input_data, capture_output=True,
-                                    timeout=timeout, check=False)
+                                    timeout=timeout, check=False, **extra)
         except subprocess.TimeoutExpired as e:
             timed_out = (e.timeout, e.output, e.stderr)
         if timed_out is not None:
@@ -272,20 +310,25 @@ class OpenSCSigner:
         """
         Зберігає PIN для наступних викликів (не робить SC_Login негайно).
 
-        ⚠️ PIN передається у командному рядку pkcs11-tool — видимий іншим
-        локальним користувачам через список процесів. Для багатокористувацьких
-        Windows-воркерів використовуй backend=iit_agent.
+        PIN іде до pkcs11-tool змінною середовища самого дочірнього процесу.
+        ⚠️ Виняток — pkcs11-tool, що цього не вміє (старіший за 0.15 або
+        обгортка): тоді PIN у командному рядку, видимий іншим локальним
+        користувачам; про це є попередження тут і в --check.
 
         ``slot`` — як у PyKCS11 backend-ів: слот саме для цього PIN.
         """
         if slot is not None:
             self._slot = slot
+        if not self.pin_through_env():
+            log.warning("%s cannot take the PIN from the environment (OpenSC older than 0.15, or "
+                        "a wrapper): it goes on the command line, visible to other local users "
+                        "while the tool runs", self._tool)
         self._pin = pin
 
     def list_objects(self) -> str:
         if not self._pin:
             raise RuntimeError("PIN не встановлено — викликай login() спочатку")
-        r = self._run(["--login", "--pin", self._pin, "--list-objects"])
+        r = self._run(["--list-objects"], login=True)
         if r.returncode != 0:
             # Must raise, not return empty: pkcs11-tool does not keep a session
             # between calls, so every operation performs its own --login. If a
@@ -320,10 +363,9 @@ class OpenSCSigner:
         out_path = str(Path(tmp) / "cert.der")
         try:
             r = self._run([
-                "--login", "--pin", self._pin,
                 "--read-object", "--type", "cert", "--id", object_id,
                 "--output-file", out_path,
-            ])
+            ], login=True)
             if r.returncode != 0:
                 stderr = r.stderr.decode("utf-8", errors="replace")
                 raise RuntimeError(f"read-object failed: {stderr}")
@@ -370,12 +412,11 @@ class OpenSCSigner:
             # signing and an encryption pair the server got certificate "01"
             # and a signature made by a different key.
             r = self._run([
-                "--login", "--pin", self._pin,
                 "--sign", "--mechanism", self._mechanism,
                 "--id", self.resolve_cert_id(),
                 "--input-file", inp_path,
                 "--output-file", out_path,
-            ])
+            ], login=True)
             if r.returncode != 0:
                 stderr = r.stderr.decode("utf-8", errors="replace")
                 raise RuntimeError(f"sign failed: {stderr}")

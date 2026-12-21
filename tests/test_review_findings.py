@@ -6,6 +6,8 @@ the bytes with the PIN really go, whether --check says what the run then does,
 which flags are read and dropped, and what a daily run loses without an error.
 Almost every test fails on 0.38; the rest guard what had to stay as it was.
 """
+import base64
+import hashlib
 import http.server
 import json
 import os
@@ -479,3 +481,96 @@ class TestDailyPlaybooks:
     def test_what_was_downloaded_reaches_the_controller_before_the_failure(self, name, stop, fetch):
         text = self._text(name)
         assert text.index(f"- name: {fetch}\n") < text.index(f"- name: {stop}\n")
+
+
+# ─── the PIN on the command line of pkcs11-tool ─────────────
+
+class TestPinForPkcs11Tool:
+    """
+    OpenSC 0.15+ reads `--pin env:NAME`. 0.14 takes the same text for the PIN:
+    seen on a built 0.14 with SoftHSM, CKR_PIN_INCORRECT, a spent attempt. So
+    the tool is recognised by its file, and never by trying.
+    """
+
+    def _calls(self, opensc, tmp_path, tool_bytes):
+        dll, _ = opensc
+        tool = tmp_path / "tool"
+        tool.write_bytes(tool_bytes)
+        seen = []
+
+        def run(cmd, env=None, **kw):
+            seen.append((cmd, env))
+            if "--output-file" in cmd:
+                Path(cmd[cmd.index("--output-file") + 1]).write_bytes(b"\x30\x82")
+            return MagicMock(returncode=0, stdout=b"", stderr=b"")
+        with patch("sedo.opensc_signer.subprocess.run", side_effect=run):
+            signer = OpenSCSigner(dll, pkcs11_tool=str(tool), cert_id="01")
+            signer.login(PIN)
+            signer.list_objects()
+            signer.get_certificate()
+            signer.sign(b"x")
+            signer.list_mechanisms()
+        return seen
+
+    def test_a_new_tool_gets_it_in_its_own_environment(self, opensc, tmp_path, caplog):
+        *with_pin, without = self._calls(opensc, tmp_path, b"\x7fELF...OK\0env:\0out")
+        assert len(with_pin) == 3
+        for cmd, env in with_pin:
+            name = cmd[cmd.index("--pin") + 1].removeprefix("env:")
+            assert PIN not in " ".join(cmd) and env[name] == PIN
+            assert env.items() >= os.environ.items() and name not in os.environ
+        assert "--pin" not in without[0] and without[1] is None
+        assert "command line" not in caplog.text
+
+    @pytest.mark.parametrize("tool", [b"\x7fELF 0.14", b"", b"#!/bin/sh\n# env: wrapper\n"])
+    def test_an_old_tool_or_a_wrapper_gets_the_pin_itself(self, opensc, tmp_path, caplog, tool):
+        *with_pin, _ = self._calls(opensc, tmp_path, tool)
+        assert all(cmd[cmd.index("--pin") + 1] == PIN and env is None for cmd, env in with_pin)
+        assert "visible to other local users" in caplog.text and PIN not in caplog.text
+
+    def test_check_says_which_way_it_goes(self, opensc, tmp_path):
+        text = f"[keys.k]\nbackend = 'opensc'\nmodule = {json.dumps(opensc[0])}\n"
+        assert "PIN буде видно в списку процесів" in chk.run_checks(_config(tmp_path, text)).render()
+        (tmp_path / "pkcs11-tool").write_bytes(b"\0env:\0")
+        assert "через змінну середовища" in chk.run_checks(_config(tmp_path, text)).render()
+
+
+# ─── what the login agrees to sign ──────────────────────────
+
+SIGNED_ATTRIBUTES = b"\x31\x81\x90" + bytes(0x90)          # what a CMS signature is made over
+
+
+class TestLoginChallenge:
+    """The server chooses the bytes, the key is a qualified one: a document must not pass for a nonce."""
+
+    def _authorize(self, challenge):
+        client = SEDOClient.__new__(SEDOClient)
+        client.sedo_url, client.signer = "https://sedo.example", MagicMock(signature_format="raw")
+        client.signer.get_certificate.return_value = b"\x30\x01"
+        client.signer.sign.return_value = b"S"
+        client.signers, client.profiles, client.session = {"auth": client.signer}, {}, MagicMock()
+        client.session.get.return_value = MagicMock(headers={})
+        client.session.post.return_value = MagicMock(
+            status_code=200, headers={"Content-Type": "application/json"},
+            json=lambda: {"challenge": base64.b64encode(challenge).decode(), "ok": True})
+        client.authorize(PIN)
+        return client.signer.sign
+
+    @pytest.mark.parametrize("data,what", [
+        (SIGNED_ATTRIBUTES, "ASN.1"), (b"\x30\x03\x02\x01\x05", "ASN.1"),
+        (b"%PDF-1.7 ...", "PDF"), (b"PK\x03\x04....", "ZIP"), (b"\xd0\xcf\x11\xe0rest", "Office"),
+        ("<?xml version='1.0'?><наказ/>".encode(), "XML"), (b"\n <html>x</html>\n", "XML or HTML"),
+        (bytes(1025), "more than 1024"),
+    ])
+    def test_a_document_is_not_signed(self, data, what, caplog):
+        with pytest.raises(RuntimeError, match=re.escape(what)):
+            self._authorize(data)
+
+    @pytest.mark.parametrize("data", [
+        bytes(range(32)), b"<" + bytes(range(200, 231)), b"\x30" + bytes(range(31)), b"nonce-4f1c", bytes(1024),
+        b"eyJhbGciOiJSUzI1NiJ9.eyJub25jZSI6IjEifQ.c2ln",
+    ])
+    def test_a_nonce_is_and_leaves_its_digest_in_the_log(self, data, caplog):
+        caplog.set_level("INFO")
+        self._authorize(data).assert_called_once_with(data)
+        assert hashlib.sha256(data).hexdigest() in caplog.text

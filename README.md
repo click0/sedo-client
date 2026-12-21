@@ -254,9 +254,14 @@ sedo-client/
   list. Every CLI (`sedo_client.py`, `opensc_signer.py`, `pkcs11_signer.py`,
   `iit_client.py`) reads `SEDO_PIN`; an empty PIN is refused before it can
   cost a token attempt
-- The `opensc` backend still passes the PIN on the `pkcs11-tool` command line
-  internally, where it is visible to other local users via the process list;
-  on multi-user Windows workers prefer `backend=iit_agent`
+- The `opensc` backend hands the PIN to `pkcs11-tool` in an environment variable
+  of that one process. A `pkcs11-tool` that cannot take it so (OpenSC older than
+  0.15, or a wrapper such as a Chocolatey shim) gets it on the command line,
+  visible to other local users while it runs; the client warns, and `--check`
+  says which way it goes
+- The login signs what the server sends. The client signs only a short one-time
+  code: a "challenge" that is a document, an ASN.1 structure or longer than 1024
+  bytes is refused, and the SHA-256 of what was signed is in the log
 
 ## Configuration: `config.toml` + `config_local.toml`
 
