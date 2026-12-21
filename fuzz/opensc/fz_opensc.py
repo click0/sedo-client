@@ -142,8 +142,8 @@ def fuzz_signer(script, cert_id):
         signer.logout()
     if PIN in trap.text():
         finding("OpenSCSigner: PIN in the log", trap.text()[:300])
-    if "LOGGING ERROR" in trap.text():
-        finding("OpenSCSigner: broken log call", trap.text()[:300])
+    if trap.broken:
+        finding("OpenSCSigner: broken log call", trap.broken[0][:300])
     # --id must be a hex CKA_ID, and --mechanism what was configured.
     for cmd in fake.cmds:
         if "--id" in cmd:

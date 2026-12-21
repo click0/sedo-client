@@ -217,6 +217,14 @@ class TestCheckMatchesTheRun:
             rep, text = self._report(tmp_path, f"[keys.k]\nbackend = 'virtual'\nmodule = {json.dumps(str(dll))}\n")
         assert not rep.ok and "Key-6.dat не знайдено" in text
 
+    def test_a_slot_with_the_agent_chosen_on_the_command_line(self, tmp_path):
+        # --backend iit_agent over a profile with a slot: the config cannot refuse it.
+        cfg = _config(tmp_path, "[keys.k]\nbackend = 'opensc'\nslot = 1\n")
+        cfg.profile("auth").backend = "iit_agent"
+        with patch.object(chk, "_check_agent"):
+            rep = chk.run_checks(cfg)
+        assert not rep.ok and "агент ІІТ слотів не має" in rep.render()
+
     def test_a_token_error_does_not_hide_the_pin_line(self, tmp_path):
         with patch.object(chk, "_check_opensc", side_effect=RuntimeError("CKR_DEVICE_ERROR")):
             dll = tmp_path / "x.dll"

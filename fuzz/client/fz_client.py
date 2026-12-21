@@ -260,8 +260,8 @@ def fuzz_authorize(reply_list):
         finding("authorize: " + tb_key(e), [r.content for r in reply_list], e)
     if PIN in trap.text():
         finding("authorize: PIN in the log", trap.text()[:300])
-    if "LOGGING ERROR" in trap.text():
-        finding("authorize: broken log call", trap.text()[:300])
+    if trap.broken:
+        finding("authorize: broken log call", trap.broken[0][:300])
     for _m, url, kw in c.session.calls:
         if PIN in repr((url, kw)):
             finding("authorize: PIN in an HTTP request", (url, kw))

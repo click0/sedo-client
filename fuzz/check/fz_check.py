@@ -248,8 +248,6 @@ def _profile(p, w):
 @settings(**SET)
 @given(worlds(), profiles)
 def fuzz_check_tells_the_truth(w, p):
-    if p["backend"] == "iit_agent" and p["slot"] is not None:
-        return                                      # a ConfigError before either of them
     # The PIN of the profile is that of the token it means: the slot when there
     # is one, otherwise one of the tokens present.
     if len(w["tokens"]) == 2 and w["mine"] == 1:

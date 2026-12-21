@@ -97,8 +97,8 @@ def fuzz_call(script, method):
         finding("call(): " + tb_key(e), [r.content for r in script], e)
     if method == "ReadPrivateKey" and PIN in trap.text():
         finding("call(ReadPrivateKey): PIN in the log", trap.text()[:300])
-    if "LOGGING ERROR" in trap.text():
-        finding("call(): broken log call", trap.text()[:300])
+    if trap.broken:
+        finding("call(): broken log call", trap.broken[0][:300])
 
 
 @settings(**SET)
@@ -162,8 +162,8 @@ def fuzz_adapter(init, uimode, devs, readkey, cert_list, info, signature, cert_i
     if PIN in trap.text():
         lines = [ln for ln in trap.lines if PIN in ln]
         finding("adapter: PIN in the log", lines[0][:300], {"devices": devs, "readkey": readkey})
-    if "LOGGING ERROR" in trap.text():
-        finding("adapter: broken log call", trap.text()[:300])
+    if trap.broken:
+        finding("adapter: broken log call", trap.broken[0][:300])
     # The PIN may go to the agent in ReadPrivateKey params only.
     for payload in c.session.post.calls:
         if isinstance(payload, dict) and payload.get("method") != "ReadPrivateKey" and PIN in repr(payload):

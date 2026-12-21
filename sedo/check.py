@@ -299,6 +299,12 @@ def _check_pykcs11(profile, module: str, rep: Report) -> None:
                 pass
 
 
+def _no_slots(profile, rep: Report) -> None:
+    """The login refuses a slot with the agent (IITAgentAdapter.login)."""
+    if profile.slot is not None:
+        rep.add(FAIL, f"slot = {profile.slot} задано, а агент ІІТ слотів не має")
+
+
 def _check_agent(profile, sedo_url: str, rep: Report) -> None:
     from .iit_client import (AGENT_CA_ENV, IITClient, IITError, discover_agent,
                             origin_from_url, read_agent_autorun, read_trusted_sites)
@@ -355,14 +361,14 @@ def check_profile(profile, sedo_url: str, is_auth_key: bool, rep: Report) -> Non
 def _check_backend(profile, sedo_url: str, rep: Report) -> None:
     backend = profile.backend
     if backend == "iit_agent":
+        _no_slots(profile, rep)
         _check_agent(profile, sedo_url, rep)
     else:
         module, how = _module_for(profile)
         if not module and backend == "auto":
             # No module anywhere: the run goes on to the agent.
             rep.add(OK, "auto → модуля PKCS#11 немає, буде використано iit_agent")
-            if profile.slot is not None:
-                rep.add(FAIL, f"slot = {profile.slot} задано, а агент ІІТ слотів не має")
+            _no_slots(profile, rep)
             _check_agent(profile, sedo_url, rep)
         elif not module:
             rep.add(FAIL, "модуль PKCS#11 не знайдено: задайте module у config_local.toml, "
@@ -404,8 +410,7 @@ def _check_backend(profile, sedo_url: str, rep: Report) -> None:
                         rep.add(OK, f"key_file: {key}")
                 _check_pykcs11(profile, module, rep)
             elif backend == "iit_agent":
-                if profile.slot is not None:
-                    rep.add(FAIL, f"slot = {profile.slot} задано, а агент ІІТ слотів не має")
+                _no_slots(profile, rep)
                 _check_agent(profile, sedo_url, rep)
 
 
