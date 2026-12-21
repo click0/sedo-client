@@ -217,10 +217,18 @@ class TestInboxShape:
         with pytest.raises(ValueError, match="'documents' type"):
             c.fetch_inbox()
 
-    def test_missing_documents_is_empty_list(self):
+    @pytest.mark.parametrize("body,match", [
+        ({}, "no 'documents' key"),
+        ({"items": [{"id": "d1"}], "total": 1}, "items, total"),
+        ({"error": "session expired"}, "session expired"),
+        ({"error": "x", "documents": []}, "refused"),
+    ])
+    def test_an_answer_without_documents_is_not_an_empty_inbox(self, body, match):
+        # It was []: "Документів: 0", exit code 0, a green daily report.
         c = _client()
-        c.session.get.return_value = _resp(200, {})
-        assert c.fetch_inbox() == []
+        c.session.get.return_value = _resp(200, body)
+        with pytest.raises(ValueError, match=match):
+            c.fetch_inbox()
 
 
 # ─── 4. PKCS#11: mechanism is discovered on the logged-in slot ──

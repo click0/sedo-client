@@ -238,7 +238,7 @@ class TestOpenSCCliStopsOnPinFailure:
             with pytest.raises(RuntimeError, match="list-objects failed"):
                 signer.list_objects()
 
-    def test_cli_spends_one_attempt_not_three(self, tmp_path, monkeypatch):
+    def test_cli_spends_one_attempt_not_three(self, tmp_path, monkeypatch, capsys):
         """--list-objects --get-cert --sign used to run three --login calls."""
         import sys
         from sedo.opensc_signer import main
@@ -250,8 +250,9 @@ class TestOpenSCCliStopsOnPinFailure:
         fake = MagicMock()
         fake.list_objects.side_effect = RuntimeError("list-objects failed: CKR_PIN_INCORRECT")
         with patch("sedo.opensc_signer.OpenSCSigner", return_value=fake):
-            with pytest.raises(RuntimeError, match="list-objects failed"):
+            with pytest.raises(SystemExit) as e:
                 main()
+        assert e.value.code == 1 and "list-objects failed" in capsys.readouterr().err
         fake.get_certificate.assert_not_called()
         fake.sign.assert_not_called()
 

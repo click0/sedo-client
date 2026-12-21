@@ -394,14 +394,17 @@ class PKCS11Signer:
 
         self.module_path = module_path
         log.info("Loading PKCS#11 module: %s", module_path)
-        self._pkcs11.load(module_path)
-        try:
-            info = self._pkcs11.getInfo()
-        except Exception:
-            # The auto backend moves on to the next candidate — don't leave
-            # this module (and its token mutex) loaded behind it.
-            unload_module(self._pkcs11)
-            raise
+        # A module that does not load (32-bit DLL in a 64-bit Python) or does not
+        # answer: RuntimeError too, so the CLIs print it instead of a traceback.
+        with token_errors(PyKCS11, f"cannot use the PKCS#11 module {module_path}"):
+            self._pkcs11.load(module_path)
+            try:
+                info = self._pkcs11.getInfo()
+            except Exception:
+                # The auto backend moves on to the next candidate — don't leave
+                # this module (and its token mutex) loaded behind it.
+                unload_module(self._pkcs11)
+                raise
         log.info("Library: %s v%d.%d, Manufacturer: %s",
                  info.libraryDescription.strip(),
                  info.libraryVersion[0], info.libraryVersion[1],
@@ -580,7 +583,7 @@ class PKCS11Signer:
 
 def main():
     import argparse
-    from ._console import force_utf8_io, module_from_env, read_pin
+    from ._console import error_exit, force_utf8_io, module_from_env, same_file
     force_utf8_io()
 
     parser = argparse.ArgumentParser(
@@ -602,12 +605,21 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    try:
-        signer = PKCS11Signer(module_from_env(args.module))
-    except (PKCS11NotAvailable, FileNotFoundError) as e:
-        print(f"❌ {e}", file=sys.stderr)
-        sys.exit(1)
+    # Before the PIN and the module: a typo in the file name must not cost a login.
+    if args.sign:
+        with error_exit(OSError):
+            data = Path(args.sign).read_bytes()
+        if args.output and same_file(args.sign, args.output):
+            parser.error("--output is the file to sign: the signature would replace it")
 
+    with error_exit(PKCS11NotAvailable, OSError, RuntimeError):
+        signer = PKCS11Signer(module_from_env(args.module))
+        with signer, token_errors(signer._PyKCS11, "PKCS#11"):
+            _run_commands(signer, args, data if args.sign else b"")
+
+
+def _run_commands(signer, args, data: bytes) -> None:
+    from ._console import read_pin
     if args.list_slots:
         slots = signer.list_slots()
         print(f"\n{len(slots)} slot(s):")
@@ -647,19 +659,16 @@ def main():
 
     if args.sign:
         args.pin = read_pin(args.pin, "PIN: ")
-
-        data = Path(args.sign).read_bytes()
-        with signer:
-            signer.login(args.pin)
-            cert = signer.get_certificate()
-            print(f"✓ Certificate: {len(cert)} bytes")
-            try:
-                signature = signer.sign(data)
-                print(f"✓ Signature: {len(signature)} bytes (mechanism 0x{signer._sign_mechanism:08X})")
-            except Exception as e:
-                print(f"❌ Sign failed: {e}", file=sys.stderr)
-                print("   Try --list-mechanisms to see what's supported", file=sys.stderr)
-                sys.exit(2)
+        signer.login(args.pin)
+        cert = signer.get_certificate()
+        print(f"✓ Certificate: {len(cert)} bytes")
+        try:
+            signature = signer.sign(data)
+            print(f"✓ Signature: {len(signature)} bytes (mechanism 0x{signer._sign_mechanism:08X})")
+        except Exception as e:
+            print(f"❌ Sign failed: {e}", file=sys.stderr)
+            print("   Try --list-mechanisms to see what's supported", file=sys.stderr)
+            sys.exit(2)
 
         output = args.output or args.sign + ".sig"
         Path(output).write_bytes(signature)

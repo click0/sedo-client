@@ -510,6 +510,7 @@ class TestCLI:
                          "[sedo]\noutput='from-config'\nsince='2026-01-02'\n[keys.k]\n")
         fake_ctx = MagicMock()
         fake_ctx.__enter__.return_value.fetch_inbox.return_value = []
+        fake_ctx.__enter__.return_value.download_all.return_value = 0
         with patch("sedo.client.SEDOClient", return_value=fake_ctx):
             main()
         fake_ctx.__enter__.return_value.fetch_inbox.assert_called_once_with(since="2026-01-02")

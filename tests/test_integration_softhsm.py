@@ -131,6 +131,36 @@ def token(tmp_path_factory):
             os.environ["SOFTHSM2_CONF"] = saved
 
 
+def test_two_real_tokens_each_gets_its_own_pin(token, tmp_path, monkeypatch):
+    """
+    Two tokens behind one module, each with its PIN. pkcs11-tool without --slot
+    logs in to the first one it sees, so one of the two PINs always went to the
+    wrong token; slot in the profile sends it where it belongs.
+    """
+    from sedo.check import _token_slots
+    from sedo.opensc_signer import OpenSCSigner
+    (tmp_path / "tokens").mkdir()
+    conf = tmp_path / "softhsm2.conf"
+    conf.write_text(f"directories.tokendir = {tmp_path / 'tokens'}\nobjectstore.backend = file\n"
+                    "log.level = ERROR\n", encoding="utf-8")
+    monkeypatch.setenv("SOFTHSM2_CONF", str(conf))
+    pins = {"LOGIN": "11111111", "SIGN": "22222222"}
+    for label, pin in pins.items():
+        _run([UTIL, "--init-token", "--free", "--label", label, "--so-pin", "87654321", "--pin", pin])
+
+    slots = _token_slots(OpenSCSigner(token.module, pkcs11_tool=TOOL).list_slots())
+    by_label = {text.split(":", 1)[1].strip(): slot for slot, text in slots}
+    assert set(by_label) == set(pins) and len(set(by_label.values())) == 2
+    for label, pin in pins.items():
+        signer = OpenSCSigner(token.module, pkcs11_tool=TOOL, slot=by_label[label])
+        signer.login(pin)
+        signer.list_objects()                          # raises on CKR_PIN_INCORRECT
+        other = OpenSCSigner(token.module, pkcs11_tool=TOOL)
+        other.login("0", slot=by_label[label])
+        with pytest.raises(RuntimeError, match="CKR_PIN"):
+            other.list_objects()
+
+
 # ═══ 1. OpenSC backend against the real pkcs11-tool ═══════════════════════
 
 class TestOpenSC:

@@ -105,13 +105,14 @@ class VirtualSigner:
         self.key_file = key_file
 
         log.info("Loading Virtual PKCS#11 module: %s", module_path)
-        self._pkcs11.load(module_path)
-        try:
-            info = self._pkcs11.getInfo()
-        except Exception:
-            from .pkcs11_signer import unload_module
-            unload_module(self._pkcs11)
-            raise
+        from .pkcs11_signer import token_errors, unload_module
+        with token_errors(PyKCS11, f"cannot use the PKCS#11 module {module_path}"):
+            self._pkcs11.load(module_path)
+            try:
+                info = self._pkcs11.getInfo()
+            except Exception:
+                unload_module(self._pkcs11)
+                raise
         log.info("Library: %s v%d.%d",
                  info.libraryDescription.strip(),
                  info.libraryVersion[0], info.libraryVersion[1])

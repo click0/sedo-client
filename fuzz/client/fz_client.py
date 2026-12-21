@@ -269,6 +269,67 @@ def fuzz_authorize(reply_list):
         finding("authorize signs an EMPTY challenge", [r.content for r in reply_list])
 
 
+# ── a day of documents, some of which SEDO fails on ───────────────────────────
+ZIP = b"PK\x03\x04" + bytes(20)
+exports = st.sampled_from(["zip"] * 6 + ["html", "empty", "404", "500", "401", "timeout", "reset"])
+day = st.lists(st.tuples(st.one_of(st.sampled_from(["a", "b", "c-1", 7, 0, "NUL", "../x", "", None, True]),
+                                   st.text("abc123", min_size=1, max_size=4)), exports), max_size=8)
+
+
+@settings(**SET)
+@given(day)
+def fuzz_download_all(documents):
+    """
+    Nothing is lost quietly: what download_all() does not count as missed is on
+    disk, whole; one bad document does not stop the others; it stops only for an
+    expired session or a SEDO that does not answer.
+    """
+    out = Path(tempfile.mkdtemp(prefix="fzday-"))
+    c = _client([])
+    kinds = [kind for _, kind in documents]
+    asked = []
+
+    def get(url, **kw):
+        kind = kinds[order[len(asked)]]
+        asked.append(kind)
+        if kind == "timeout":
+            raise requests.Timeout("read timed out")
+        if kind == "reset":
+            raise requests.ConnectionError("reset")
+        return {"zip": response(200, ZIP, "application/zip"), "empty": response(200, b"", "application/zip"),
+                "html": response(200, b"<html>login</html>", "text/html")}.get(kind) or response(int(kind), b"x")
+
+    # Only an id that can be a file name reaches the network at all.
+    def safe(doc_id):
+        try:
+            return sc._safe_doc_id(str(doc_id) if type(doc_id) is int else doc_id)
+        except ValueError:
+            return None
+    order = [i for i, (doc_id, _) in enumerate(documents) if safe(doc_id)]
+    c.session = type("S", (), {"get": staticmethod(get)})()
+    docs = [{"id": doc_id} for doc_id, _ in documents]
+    stopped = None
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            missed = c.download_all(docs, out)
+        except (ValueError, RuntimeError, requests.RequestException) as e:
+            stopped = e
+    done = order[:len(asked)]
+    saved = {safe(documents[i][0]) + ".zip" for i in done if kinds[i] == "zip"}
+    on_disk = {p.name for p in out.iterdir()}
+    if on_disk != saved or any(p.read_bytes() != ZIP for p in out.iterdir()):
+        finding("download_all: files on disk are not the documents SEDO gave", documents, (sorted(on_disk), sorted(saved)))
+    if stopped is None:
+        if missed != len(docs) - sum(kinds[i] == "zip" for i in order):
+            finding("download_all: the count of missed documents is wrong", documents, missed)
+        if {"html", "401"} & set(asked):
+            finding("download_all goes on after the session has expired", documents)
+    elif not ({"html", "401"} & set(asked[-1:])
+              or (len(asked) >= 3 and all(k in ("timeout", "reset") for k in asked[-3:]))):
+        finding("download_all stops although the session works", documents, stopped)
+    shutil.rmtree(out, ignore_errors=True)
+
+
 # ── the whole CLI ─────────────────────────────────────────────────────────────
 @settings(**{**SET, "max_examples": max(200, N // 4)})
 @given(st.lists(replies, max_size=5), st.booleans())
@@ -319,6 +380,10 @@ def fuzz_main(reply_list, with_since):
     m = re.search(r"Документів: (\d+)", stdout.getvalue())
     if code == 0 and not m:
         finding("main(): exit 0 without the 'Документів: N' line the playbook greps", stdout.getvalue())
+    if code == 0 and m and int(m.group(1)) and not files:
+        finding("main(): exit 0 with documents in the inbox and none saved", stdout.getvalue())
+    if any(p.suffix == ".part" for p in files):
+        finding("main(): a half-written file is left behind", [p.name for p in files])
     if code == 0 and m:
         n_ok = stdout.getvalue().count("  ✓ ")
         if n_ok != len(files):
@@ -333,4 +398,4 @@ def fuzz_main(reply_list, with_since):
 
 if __name__ == "__main__":
     main("sedo/client.py", fuzz_safe_doc_id, fuzz_next_url, fuzz_fetch_inbox, fuzz_document_body,
-         fuzz_verify_accepted, fuzz_authorize, fuzz_main)
+         fuzz_verify_accepted, fuzz_authorize, fuzz_download_all, fuzz_main)

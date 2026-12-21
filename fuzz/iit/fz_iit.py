@@ -1,7 +1,13 @@
 """Fuzz sedo/iit_client.py and IITAgentAdapter against an agent that answers anything."""
 import base64
+import io
 import os
 import sys
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from requests.adapters import HTTPAdapter
+from requests.utils import select_proxy
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shared"))
 from common import PIN, exc_chain_text, finding, main, response, tb_key, trap_logs  # noqa: E402
@@ -247,6 +253,57 @@ def fuzz_as_port(value):
             finding(f"{fn.__name__}: " + tb_key(e), value, e)
 
 
+# ── the environment requests reads on its own ────────────────────────────────
+PROXY_VARS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+OTHER_VARS = {"NO_PROXY": ["", "localhost", "*", "example.org"], "REQUESTS_CA_BUNDLE": [__name__, "/nonexistent.pem"],
+              "CURL_CA_BUNDLE": ["/nonexistent.pem"]}
+environments = st.fixed_dictionaries({}, optional={
+    **{v: st.sampled_from(["http://proxy.example:3128", "http://10.0.0.1:8080", "socks5h://proxy.example:1080"])
+       for v in PROXY_VARS},
+    **{v: st.sampled_from(values) for v, values in OTHER_VARS.items()}})
+redirects = st.sampled_from([None, None, 301, 302, 307, 308])
+
+
+@settings(**SET)
+@given(environments, st.booleans(), st.sampled_from(["127.0.0.1", "localhost", "::1", "[::1]", "LocalHost"]), redirects)
+def fuzz_environment(env, https, host, redirect):
+    """
+    Whatever proxies and CA bundles the environment names, and wherever the
+    agent redirects: every request, the one with the PIN included, goes
+    straight to the loopback address, and the CA bundle is the one we chose.
+    """
+    sent = []
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        sent.append((request.url, select_proxy(request.url, proxies), verify))
+        r = response(redirect or 200, b'{"jsonrpc":"2.0","result":{}}', url=request.url)
+        if redirect:
+            r.headers["Location"] = "http://elsewhere.example/json-rpc"
+        r.request, r.raw = request, io.BytesIO()
+        return r
+
+    # Every *proxy* variable goes, no_proxy too: the one of the machine the
+    # fuzzer runs on covers the loopback and hides exactly what is looked for.
+    clean = {k: v for k, v in os.environ.items() if "proxy" not in k.lower() and k not in OTHER_VARS}
+    with patch.dict(os.environ, {**clean, **env}, clear=True), patch.object(HTTPAdapter, "send", send):
+        try:
+            ic.probe_port(host=host, port=8081, use_https=https)
+            ic.verify_agent(host=host, port=8081, use_https=https)
+            client = ic.IITClient(host=host, port=8081, use_https=https)
+            client.read_private_key({"devIndex": 0}, PIN)
+        except ic.IITError:
+            pass
+        except Exception as e:
+            finding("the environment breaks the agent client: " + tb_key(e), (env, https, redirect), e)
+    for url, proxy, verify in sent:
+        if proxy:
+            finding("a request to the loopback agent goes to a proxy", (env, https, host), (url, proxy))
+        if urlsplit(url).hostname not in ("127.0.0.1", "localhost", "::1"):
+            finding("a request leaves the loopback after a redirect", (env, https, redirect), url)
+        if url.startswith("https:") and verify in ("/nonexistent.pem", __name__):
+            finding("a CA bundle from the environment replaces the agent's", (env, https), verify)
+
+
 if __name__ == "__main__":
     main("sedo/iit_client.py and IITAgentAdapter", fuzz_decode_signature, fuzz_call, fuzz_sign, fuzz_adapter,
-         fuzz_echo, fuzz_verify_agent, fuzz_origin, fuzz_as_port)
+         fuzz_echo, fuzz_verify_agent, fuzz_origin, fuzz_as_port, fuzz_environment)

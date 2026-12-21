@@ -437,7 +437,7 @@ class TestEmptyPin:
         (tmp_path / "d.bin").write_bytes(b"x")
         monkeypatch.setattr(sys, "argv", ["pkcs11_signer", "--module", "m.dll",
                                           "--sign", "d.bin"])
-        fake = MagicMock()
+        fake = MagicMock(_PyKCS11=object())
         with patch("sedo.pkcs11_signer.PKCS11Signer", return_value=fake), \
              patch("getpass.getpass", return_value=""), \
              pytest.raises(SystemExit):
@@ -463,10 +463,11 @@ def test_non_object_documents_are_skipped(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["sedo-client", "--pin", "1", "--fetch",
                                       "--output", str(tmp_path / "out")])
-    fake_ctx = MagicMock()
-    sedo = fake_ctx.__enter__.return_value
-    sedo.fetch_inbox.return_value = ["junk", {"id": "doc-1"}]
-    sedo.download_document.return_value = Path("doc-1.zip")
-    with patch("sedo.client.SEDOClient", return_value=fake_ctx):
+    with patch("sedo.client.SEDOClient._pick_backend", return_value=MagicMock()), \
+         patch("sedo.client.SEDOClient.authorize"), \
+         patch("sedo.client.SEDOClient.fetch_inbox", return_value=["junk", {"id": "doc-1"}]), \
+         patch("sedo.client.SEDOClient.download_document", return_value=Path("doc-1.zip")) as get, \
+         pytest.raises(SystemExit) as e:
         main()
-    sedo.download_document.assert_called_once()
+    get.assert_called_once()
+    assert e.value.code == 1            # one entry was not a document: not a clean run

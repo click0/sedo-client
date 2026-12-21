@@ -9,12 +9,14 @@ License:  BSD 3-Clause "New" or "Revised" License
 Year:     2025-2026
 """
 
+import contextlib
 import os
 import sys
 import unicodedata
 from typing import Optional
 
 __all__ = ["force_utf8_io", "read_pin", "pin_problem", "check_pin", "module_from_env",
+           "error_exit", "same_file",
            "PIN_ENV", "MODULE_ENV", "MODULE_DIRS_ENV"]
 
 # Environment variable every CLI accepts instead of --pin (argv is visible in
@@ -122,6 +124,29 @@ def check_pin(pin: str, source: str) -> str:
               f"(a failed login spends one of the PIN attempts).", file=sys.stderr)
         raise SystemExit(2)
     return pin
+
+
+@contextlib.contextmanager
+def error_exit(*errors):
+    """
+    ``❌ message`` and exit code 1 for the expected failures of a standalone CLI
+    (no module, no token, a wrong PIN, a missing file). They came out as a
+    traceback, the useful line last. Anything not in ``errors`` still does:
+    that is a bug to be reported, not a message for the operator.
+    """
+    try:
+        yield
+    except errors as e:
+        print(f"❌ {e}", file=sys.stderr)
+        raise SystemExit(1) from e
+
+
+def same_file(source, out) -> bool:
+    """
+    True when ``out`` is ``source``: writing the signature there would replace
+    the document that was just signed. Links and other spellings of the path count.
+    """
+    return os.path.exists(out) and os.path.samefile(source, out)
 
 
 def module_from_env(argv_module: Optional[str]) -> Optional[str]:

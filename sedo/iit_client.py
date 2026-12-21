@@ -90,12 +90,22 @@ def _is_loopback(host: str) -> bool:
     """True for 127.0.0.1 / ::1 / localhost — the only hosts where TLS
     verification may be skipped (self-signed agent cert)."""
     import ipaddress
+    # "[::1]" (as in a URL) and "LOCALHOST" are the same host: read as remote
+    # ones they got the proxy of the environment.
+    host = host.strip("[]").lower()
     if host == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _agent_url(host: str, port: int, use_https: bool) -> str:
+    """The JSON-RPC endpoint; an IPv6 address gets the brackets a URL needs."""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{'https' if use_https else 'http'}://{host}:{port}/json-rpc"
 
 
 def _as_port(value) -> Optional[int]:
@@ -408,14 +418,27 @@ def _tls_verify(host: str, use_https: bool) -> Union[bool, str]:
     return False
 
 
+# proxies= for a loopback agent: None removes what requests takes from
+# HTTP_PROXY / HTTPS_PROXY / ALL_PROXY and, on Windows, from the system proxy
+# settings. requests applies those to 127.0.0.1 as well (only NO_PROXY or an
+# explicit bypass list stops it): every JSON-RPC call, ReadPrivateKey with the
+# PIN in clear text included, went to the proxy host instead of the agent.
+_NO_PROXY = {"http": None, "https": None, "all": None}
+
+
 def _request(method: str, url: str, verify: Union[bool, str], **kw):
     """
     requests.request with one retry without verification when the agent's
     CA bundle does not fit its certificate (for example a leaf whose SAN says
     `localhost` while we connect to 127.0.0.1). Only ever downgrades a
-    bundle, never True: a non-loopback host stays fully verified.
+    bundle, never True: a non-loopback host stays fully verified. A loopback
+    agent is reached directly, never through a proxy, and no redirect is
+    followed: JSON-RPC has none, and one would lead off the loopback.
     """
     send = getattr(requests, method.lower())       # requests.options / requests.post
+    kw["allow_redirects"] = False
+    if _is_loopback(urlsplit(url).hostname or ""):
+        kw["proxies"] = _NO_PROXY
     try:
         return send(url, verify=verify, **kw)
     except requests.exceptions.SSLError as e:
@@ -428,8 +451,7 @@ def _request(method: str, url: str, verify: Union[bool, str], **kw):
 def probe_port(host: str = "127.0.0.1", port: int = 8081,
                timeout: float = 1.0, use_https: bool = False) -> bool:
     """Перевіряє чи відповідає сервер на порту."""
-    scheme = "https" if use_https else "http"
-    url = f"{scheme}://{host}:{port}/json-rpc"
+    url = _agent_url(host, port, use_https)
     try:
         # OPTIONS preflight — агент підтримує CORS
         r = _request("OPTIONS", url, _tls_verify(host, use_https), timeout=timeout)
@@ -452,8 +474,7 @@ def verify_agent(host: str = "127.0.0.1", port: int = 8081,
     `error` у відповіді теж підходить: агент, що не знає GetVersion, поверне
     -32601, і це так само доводить, що це JSON-RPC сервер, а не випадковий HTTP.
     """
-    scheme = "https" if use_https else "http"
-    url = f"{scheme}://{host}:{port}/json-rpc"
+    url = _agent_url(host, port, use_https)
     try:
         r = _request("POST", url, _tls_verify(host, use_https),
                      json={"jsonrpc": "2.0", "id": 0, "method": "GetVersion", "params": []},
@@ -636,8 +657,7 @@ class IITClient:
         self.host = host
         self.port = port
         self.use_https = use_https
-        scheme = "https" if use_https else "http"
-        self.base_url = f"{scheme}://{host}:{port}/json-rpc"
+        self.base_url = _agent_url(host, port, use_https)
         # The agent matches Origin against TrustedSites exactly (scheme+host,
         # no path, no trailing slash) — normalise whatever the config said.
         self.origin = origin_from_url(origin)
@@ -657,6 +677,11 @@ class IITClient:
         # cert is self-signed per machine). Any non-loopback host (e.g.
         # --host remote --https) keeps full system verification.
         self.session.verify = _tls_verify(host, use_https)
+        # Loopback only: no proxy from the environment or the Windows settings
+        # (see _NO_PROXY: the PIN went there in clear text), no ~/.netrc, and
+        # no REQUESTS_CA_BUNDLE, which silently replaced the verify= above.
+        if _is_loopback(host):
+            self.session.trust_env = False
 
         self._rpc_id = 0
         self._session_id: Optional[str] = None
@@ -693,9 +718,12 @@ class IITClient:
         # Never log params for PIN-carrying methods (would leak the PIN at -v).
         secret = method in _REDACTED_METHODS
         log.debug("→ %s(%s)", method, "[***]" if secret else params)
+        # allow_redirects=False: a 307/308 would repeat the body, PIN and all,
+        # to wherever Location points. An answer 3xx is an HTTP error below.
         try:
             try:
-                r = self.session.post(self.base_url, json=payload, timeout=self.timeout)
+                r = self.session.post(self.base_url, json=payload, timeout=self.timeout,
+                                      allow_redirects=False)
             except requests.exceptions.SSLError as e:
                 if not (isinstance(self.session.verify, str) and _is_loopback(self.host)):
                     raise
@@ -707,7 +735,8 @@ class IITClient:
                 log.warning("TLS verification of the agent with %s failed (%s); "
                             "continuing without certificate verification on loopback",
                             bundle, e)
-                r = self.session.post(self.base_url, json=payload, timeout=self.timeout)
+                r = self.session.post(self.base_url, json=payload, timeout=self.timeout,
+                                      allow_redirects=False)
         except requests.exceptions.RequestException as e:
             raise IITAgentNotFound(f"Failed to reach agent: {e}") from e
 
@@ -924,7 +953,7 @@ class IITClient:
 
 def main():
     import argparse
-    from ._console import force_utf8_io, read_pin
+    from ._console import error_exit, force_utf8_io, read_pin
     force_utf8_io()
     parser = argparse.ArgumentParser(description="IIT Agent client")
     parser.add_argument("--discover", action="store_true", help="Find agent and print info")
@@ -958,7 +987,7 @@ def main():
     else:
         client = IITClient(host=args.host, port=args.port, use_https=args.https)
 
-    with client:
+    with error_exit(IITError), client:
         print(f"Version: {client.get_version()}")
 
         if args.list_devices:

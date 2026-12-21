@@ -73,6 +73,8 @@ MAX_ERROR_LINES = 20
 _TOKEN_RE = re.compile(r"[0-9]{5,}:[A-Za-z0-9_-]{30,}")
 # The line the playbooks' changed_when greps (sedo.client main()).
 _DOCS_RE = re.compile(r"Документів:\s*(\d+)")
+# "⚠ Не завантажено: K з N", printed when some of them failed (exit code 1).
+_MISSED_RE = re.compile(r"Не завантажено:\s*(\d+)\s+з\s+(\d+)")
 
 
 class ReportError(RuntimeError):
@@ -90,15 +92,22 @@ def _short(path: str) -> str:
     return "/".join(PurePath(path).parts[-3:])
 
 
+def _missed(w: dict) -> str:
+    """" (не завантажено K з N документів)" when the client said so, else ""."""
+    stdout = w.get("stdout")
+    m = _MISSED_RE.search(stdout) if isinstance(stdout, str) else None
+    return f" (не завантажено {m.group(1)} з {m.group(2)} документів)" if m else ""
+
+
 def _worker_line(w: dict) -> str:
     host = str(w.get("host", "?"))
     rc = w.get("rc")
     if w.get("error"):
-        return f"  ✗ {host}: {' '.join(str(w['error']).split())}"
+        return f"  ✗ {host}: {' '.join(str(w['error']).split())}" + _missed(w)
     if rc is None:
         return f"  – {host}: клієнт не запускався"
     if rc != 0:
-        return f"  ✗ {host}: клієнт завершився з кодом {rc}"
+        return f"  ✗ {host}: клієнт завершився з кодом {rc}" + _missed(w)
     docs = count_documents(w.get("stdout", ""))
     return f"  ✓ {host}: " + (f"документів {docs}" if docs is not None else "без завантаження")
 
@@ -137,11 +146,15 @@ def build_report(summary: dict) -> str:
     errors = [v for v in verify if v.get("rc") not in (0, 1) or v.get("crash")]
     failed_workers = [w for w in workers if w.get("rc") != 0 or w.get("error")]
 
-    ok = not errors and not failed_workers and not missing
+    # No worker at all (an empty group, a wrong --limit) is not a good day: the
+    # report said ✅ with "Підписи: усього 0" and nothing had run.
+    ok = bool(workers) and not errors and not failed_workers and not missing
     lines = [f"{'✅' if ok else '⚠️'} СЕДО ЗСУ, щоденний прогін {summary.get('date') or '?'}"]
     if workers:
         lines.append("Воркери:")
         lines += [_worker_line(w) for w in workers]
+    else:
+        lines.append("Жоден воркер не запускався")
     if missing:
         # Not "N errors": nobody checked these signatures at all.
         lines.append(f"Підписи НЕ перевірено: ua-sign-verify не знайдено ({missing}), "

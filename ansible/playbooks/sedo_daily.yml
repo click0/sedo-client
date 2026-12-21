@@ -22,6 +22,14 @@
 
   vars:
     date_today: "{{ ansible_date_time.date }}"
+    # --since — учора, а не сьогодні. Cron о 08:00 з --since сьогодні бере лише
+    # документи з півночі до восьмої: усе, що надійшло пізніше, назавтра вже
+    # «вчорашнє», і його не завантажив би жоден прогін. Документ, що
+    # трапився у двох вибірках поспіль, просто завантажиться двічі. Після
+    # днів без прогону: -e sedo_days_back=<скільки днів наздогнати>.
+    fetch_since: >-
+      {{ '%Y-%m-%d' | strftime(((date_today ~ ' 12:00:00') | to_datetime).timestamp()
+                               - (sedo_days_back | default(1) | int) * 86400) }}
     output_dir: "{{ client_path }}\\downloads\\{{ date_today }}"
     report_root: /opt/sedo-reports
     # Де шукати PKCS#11 модуль, у порядку пріоритету:
@@ -166,7 +174,7 @@
               --backend {{ sedo_backend | default('opensc') }}
               --module "{{ pkcs11_module }}"
               --fetch
-              --since "{{ date_today }}"
+              --since "{{ fetch_since }}"
               --output "{{ output_dir }}"
           environment: >-
             {{ {'SEDO_PIN': almaz_pins[inventory_hostname]} | combine(sedo_pin_env | default({})) }}
@@ -189,13 +197,6 @@
               stderr: "{{ sedo_result.stderr | default('') }}"
           when: sedo_result.rc | default(-1) != 0
 
-        - name: Зупинити якщо клієнт завершився з помилкою
-          ansible.builtin.fail:
-            msg: >-
-              sedo-client завершився з rc={{ sedo_result.rc | default('(не запустився)') }}
-              — див. діагностику вище
-          when: sedo_result.rc | default(-1) != 0
-
         - name: Знайти завантажені файли
           ansible.windows.win_find:
             paths: "{{ output_dir }}"
@@ -209,6 +210,16 @@
             flat: true
           loop: "{{ downloaded.files }}"
           when: downloaded.files | length > 0
+
+        # Лише після Fetch: клієнт завершується з 1 і тоді, коли не завантажився
+        # один документ з багатьох. Решта вже на воркері і має дійти до
+        # контролера й верифікації, а прогін однаково закінчиться помилкою.
+        - name: Зупинити якщо клієнт завершився з помилкою
+          ansible.builtin.fail:
+            msg: >-
+              sedo-client завершився з rc={{ sedo_result.rc | default('(не запустився)') }}
+              — див. діагностику вище
+          when: sedo_result.rc | default(-1) != 0
 
         - name: Позначити, що воркер відпрацював
           ansible.builtin.set_fact:

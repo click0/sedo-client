@@ -168,6 +168,13 @@ ansible-playbook -i inventory/hosts.yml playbooks/sedo_daily.yml --ask-vault-pas
         >> /var/log/sedo-client.log 2>&1
 ```
 
+Each run asks for documents since **yesterday**: with "since today" a run at
+08:00 would never see what arrives after eight. A document caught by two runs is
+downloaded twice. After days without a successful run add
+`-e sedo_days_back=<days>` to catch up. A document that fails to download does
+not stop the others: they reach the controller and are verified, and the run
+ends in failure with the count.
+
 ## Layout
 
 ```
@@ -294,6 +301,10 @@ walks every profile: module present and its bitness, `pkcs11-tool` found and of 
 same bitness, token visible, which signing mechanism will be chosen, which
 certificates (CKA_IDs) the token exposes and whether `cert_id` is among them,
 where the PIN would come from. No `C_Login` anywhere; exit code 1 on any ✗.
+`--backend`, `--module`, `--key-file` and `--url` apply to the check as they do to
+a run. With two tokens plugged in set `slot` in each profile (the id in brackets
+from `opensc_signer.py --module … --list-slots`): without it the PIN goes to the
+first token, whichever that is.
 Paste its output when asking for help.
 
 ## Environment variables

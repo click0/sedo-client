@@ -46,6 +46,7 @@ Year:     2025-2026
 |---|---|---|
 | `fetch_inbox` (`/api/documents/inbox?since=`) | шлях здогаданий; `since` передається | `TestDirectKEP`, `test_sedo_client::TestFetchInbox` |
 | Прострочена сесія → помилка, не «0 документів» | тримається | `TestSessionExpiry::test_inbox_without_session_raises` |
+| Відповідь без `documents` або з `error` → помилка, не «0 документів» | тримається | `test_an_answer_without_documents_is_not_an_empty_inbox` |
 | Пагінація (`next`) | працює за здогаданою схемою: рядок `next` (відносний чи абсолютний) лише на тому ж хості, без циклів, до 100 сторінок; без `next` — як раніше | `TestInboxPagination` (обидва файли тестів) |
 | `download_document` (`/api/documents/<id>/export`) | шлях здогаданий; ZIP пишеться як `<id>.zip` | `TestDirectKEP`, `test_sedo_client::TestDownloadDocument` |
 | Перевірка тіла (HTML замість ZIP при протухлій сесії) | працює: HTML і порожня відповідь відхиляються, не-ZIP зберігається з попередженням | `TestSessionExpiry::test_download_of_a_non_document_is_rejected`, `test_expired_session_redirect_to_login_is_rejected`, `test_cli_stops_on_an_html_export` |
@@ -57,6 +58,7 @@ Year:     2025-2026
 |---|---|
 | `changed_when` обох playbook-ів шукає `Документів: [1-9]` у stdout | `TestCLIContract::test_fetch_prints_what_the_playbook_parses` |
 | Playbook-и передають лише прапорці, які знає парсер | `TestCLIContract::test_playbooks_only_pass_flags_the_parser_knows` |
+| `--since` — від учора (`sedo_days_back`), інакше документи після ранкового прогону не завантажив би жоден; завантажене доходить до контролера і тоді, коли клієнт завершився з помилкою | `TestDailyPlaybooks` |
 | 0 документів — не `changed` | `TestCLIContract::test_zero_documents_is_not_changed` |
 | PIN у `vault.yml` — рядок у лапках: без лапок YAML читає `0123` як 83, і воркер зупиняється до запуску клієнта; `config_local.toml` з шаблону читається клієнтом за будь-яких імен профілів | `TestQuotedPins`, `TestConfigTemplate` |
 | Верифікація `ua-sign-verify` на контролері: виклик однаковий в обох плейбуках, код 0 — валідний, 1 — попередження, інше — помилка; відсутній верифікатор — «не перевірено», а не «помилки підписів»; падіння (код 1 + traceback) — помилка | `TestVerifierContract`, `TestBuildReport` |
@@ -114,7 +116,7 @@ Hyper-V, AF_UNIX): бібліотека завантажується в коже
 
 | Питання | Стан | Що від нього залежить |
 |---|---|---|
-| Чи працює прямий шлях повз SC-2: `curl.exe -sS -o NUL -w "%{http_code}\n" https://sedo.local/` (PowerShell, саме `curl.exe`; на тій самій машині він іде повз SC-2, як і клієнт; токен і PIN не потрібні) | **не перевірено** | 200/302 — клієнту SC-2 не потрібен, Linux-воркери можливі; таймаут, відмова чи помилка TLS — СЕДО лише через шлюз |
+| Чи працює прямий шлях повз SC-2: `curl.exe -sS -o NUL -w "%{http_code}\n" https://sedo.local/` (PowerShell, саме `curl.exe`; на тій самій машині він іде повз SC-2, як і клієнт; токен і PIN не потрібні) | **на робочій машині закрито**: з'єднання відхиляє сама машина за 13 мс (`WSAEACCES`, 10013), і для `sedo.local`, і для шлюзу; хто саме блокує (брандмауер чи захисне ПЗ), невідомо. З Linux без SC-2 не перевірено | 200/302 — клієнту SC-2 не потрібен, Linux-воркери можливі; таймаут, відмова чи помилка TLS — СЕДО лише через шлюз |
 | Яким ключем входить SC-2 (`CryptoProvider`: `KeyMedia`, `Device`, `Type`; без `Password`) | **невідомо** | якщо тим самим Алмаз-1К — служба SC-2 може тримати токен під час підпису клієнта |
 | Сесія SC-2 для прогону без людини | **невідомо** | пароль ключа не збережено: щоденний прогін працюватиме, лише поки сесію SC-2 хтось відкрив |
 | Linux-воркери (Wine) | залежить від першого рядка | під Wine SC-2 немає: без прямого шляху Linux-воркери СЕДО не бачать (хіба що через Windows-машину з SC-2 як проксі — окрема задача) |
