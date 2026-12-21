@@ -11,6 +11,7 @@ Year:     2025-2026
 
 import base64
 import binascii
+import hashlib
 import logging
 import os
 import re
@@ -98,6 +99,60 @@ def _document_body(doc_id: str, r) -> bytes:
         log.warning("document %s: response is not a ZIP (Content-Type %s), saved as is",
                     doc_id, ctype or "none")
     return body
+
+
+# A login challenge is a nonce: 16–64 bytes, a few hundred for a signed token.
+MAX_CHALLENGE = 1024
+_DOCUMENT_STARTS = (
+    (b"%PDF", "a PDF"), (b"PK\x03\x04", "a ZIP or an Office document"),
+    (b"\xd0\xcf\x11\xe0", "an Office document"), (b"{\\rtf", "an RTF document"),
+)
+
+
+def _is_whole_der(data: bytes) -> bool:
+    """One ASN.1 SEQUENCE or SET that fills ``data`` exactly."""
+    if len(data) < 2 or data[0] not in (0x30, 0x31):
+        return False
+    if data[1] < 0x80:
+        return len(data) == 2 + data[1]
+    n = data[1] & 0x7F
+    return 0 < n <= 4 and len(data) == 2 + n + int.from_bytes(data[2:2 + n], "big")
+
+
+def _is_markup(data: bytes) -> bool:
+    """XML or HTML: text from "<" to ">". Not the first byte alone: one random nonce in 256 has it."""
+    try:
+        text = data.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        return False
+    return len(text) > 2 and text[0] == "<" and text[-1] == ">"
+
+
+def _check_challenge(data: bytes) -> None:
+    """
+    RuntimeError for a "challenge" that is something to sign for real.
+
+    The login signs what the server sends, with a qualified key. The same
+    call on a contract, or on the signedAttributes of a CMS (a DER SET), is a
+    legally valid signature of that document, made without the owner seeing
+    it. A nonce is short and has no structure, so anything long, or that
+    starts like a document, or is a complete ASN.1 structure, is refused.
+
+    What this cannot tell: a bare 32-byte hash of a document looks like a
+    nonce. The digest of everything signed is logged for that reason.
+    """
+    what = None
+    if len(data) > MAX_CHALLENGE:
+        what = f"{len(data)} bytes, more than {MAX_CHALLENGE}"
+    elif _is_whole_der(data):
+        what = "an ASN.1 structure (signed attributes, a certificate request…)"
+    elif _is_markup(data):
+        what = "XML or HTML"
+    else:
+        what = next((name for start, name in _DOCUMENT_STARTS if data.lstrip().startswith(start)), None)
+    if what:
+        raise RuntimeError(f"SEDO sent {what} as the login challenge; not signing it: this is not "
+                           "a one-time code, and the signature would be valid for its content")
 
 
 # Keys a verify endpoint may use to say "no" inside a 200 response.
@@ -538,6 +593,9 @@ class SEDOClient:
                 else:
                     challenge_bytes = challenge
 
+                _check_challenge(challenge_bytes)
+                log.info("Signing the challenge: %d bytes, sha256 %s", len(challenge_bytes),
+                         hashlib.sha256(challenge_bytes).hexdigest())
                 signature = self.signer.sign(challenge_bytes)
                 log.info("Signature: %d bytes, format %s", len(signature),
                          getattr(self.signer, "signature_format", "unknown"))

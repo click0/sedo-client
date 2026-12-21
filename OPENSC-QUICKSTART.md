@@ -113,7 +113,11 @@ certutil -dump cert.der
 ## Використання в sedo-client
 
 Чотири backend на вибір (`--backend auto` = opensc → pkcs11 → virtual → iit_agent).
-PIN — через `SEDO_PIN` або запит, не `--pin` (його видно у списку процесів):
+PIN — через `SEDO_PIN` або запит, не `--pin` (його видно у списку процесів). У
+командах `pkcs11-tool` вище можна так само: з OpenSC 0.15 замість `--pin XXXX`
+працює `--pin env:MYPIN`, коли PIN лежить у `$env:MYPIN`. Старіша версія візьме
+`env:MYPIN` за сам PIN і витратить спробу, тож спершу перевірте версію OpenSC.
+Клієнт розпізнає це сам:
 
 ```powershell
 $env:SEDO_PIN = Read-Host "PIN"

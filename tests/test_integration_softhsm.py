@@ -176,6 +176,22 @@ class TestOpenSC:
         ids = s.sign_mechanism_ids()           # SoftHSM has no unnamed sign mechs
         assert isinstance(ids, list) and all(isinstance(i, int) for i in ids)
 
+    def test_the_pin_is_never_on_the_command_line(self, token, monkeypatch):
+        """The real pkcs11-tool (0.15 or newer) logs in with the PIN from its own environment."""
+        import sedo.opensc_signer as osig
+        real, commands = subprocess.run, []
+
+        def spy(cmd, **kw):
+            commands.append(" ".join(map(str, cmd)))
+            return real(cmd, **kw)
+        s = self._signer(token)
+        assert s.pin_through_env(), "the literal pin_through_env() looks for is gone from pkcs11-tool"
+        s.login(PIN)
+        monkeypatch.setattr(osig.subprocess, "run", spy)
+        assert "Private Key Object" in s.list_objects()        # only after a login
+        assert s.get_certificate("01") and s.sign(bytes(32))
+        assert len(commands) >= 3 and not any(PIN in c for c in commands)
+
     def test_certificate_is_selected_by_id(self, token):
         s = self._signer(token)
         s.login(PIN)

@@ -63,7 +63,11 @@ def _file(name: str, bits) -> str:
 
 
 HW = {b: _file(f"hw{b}.dll", b) for b in (None, 32, 64)}
-TOOLS = {b: _file(f"tool{b}", b) for b in (None, 32, 64)}
+TOOLS = {(b, new): _file(f"tool{b}{new}", b) for b in (None, 32, 64) for new in (False, True)}
+for (_b, _new), _path in TOOLS.items():
+    if _new:                              # OpenSC 0.15+: reads the PIN from the environment
+        with open(_path, "ab") as _fh:
+            _fh.write(b"\0env:\0")
 KEYFILE = _file("Key-6.dat", None)
 MISSING = str(TMP / "not-there.dll")
 
@@ -103,7 +107,17 @@ class Machine:
             return out("Supported mechanisms:\n  SHA-1, digest\n"
                        + "".join(f"  mechtype-0x{m:X}, sign, verify\n" for m in token["mechs"]))
         logged = "--login" in args
-        if logged and not self._login(slot, opt["--pin"]):
+        if logged:
+            # Like the real ones: 0.15 and later read env:NAME, an older tool
+            # takes the same five letters and the name for the PIN.
+            pin = opt["--pin"]
+            with open(tool, "rb") as fh:
+                new = b"env:\0" in fh.read()
+            if new and pin == PIN:
+                finding("the PIN is on the command line of a tool that can do without it", self.w)
+            if new and pin.startswith("env:"):
+                pin = kw["env"].get(pin[4:])
+        if logged and not self._login(slot, pin):
             return out(code=1, err="C_Login failed: rv = CKR_PIN_INCORRECT (0xa0)")
         if "--list-objects" in args:
             text = "".join(f"Certificate Object; type = X.509 cert\n  ID:         {c}\n" for c in token["certs"])
@@ -220,6 +234,7 @@ def worlds(draw):
                    for i, s in enumerate(slots)],
         "mine": draw(st.integers(0, 1)),            # which token the PIN belongs to
         "tool": draw(mostly(bits, st.just("none"), odds=3)),
+        "env_pin": draw(st.booleans()),             # the tool is new enough for --pin env:NAME
         "found": draw(mostly(bits, st.just("none"), odds=3)),       # what module auto-discovery finds
         "pykcs11": draw(mostly(st.just(True), st.just(False), odds=2)),
         "agent": draw(st.booleans()),
@@ -262,7 +277,7 @@ def fuzz_check_tells_the_truth(w, p):
     def find_tool(cls=None):
         if w["tool"] == "none":
             raise osig.OpenSCNotFound("pkcs11-tool not found")
-        return TOOLS[w["tool"]]
+        return TOOLS[w["tool"], w["env_pin"]]
 
     import importlib.util
     real_spec = importlib.util.find_spec
@@ -309,7 +324,8 @@ def _compare(config, machine, w, p):
         finding("--check does not say where the PIN comes from", (w, p), text)
     if "впала" in text:
         finding("--check: a part of the check crashed: " + re.sub(r"0x\w+|\d+", "N", text.split("впала", 1)[1][:70]), (w, p), text)
-    levels = {level for level, _ in rep.lines}
+    # The note about an old pkcs11-tool is not about anything that can fail.
+    levels = {level for level, line in rep.lines if "видно в списку процесів" not in line}
     m = re.search(r"буде використано (\w+)", text)
     announced = m.group(1) if m else p["backend"]
 

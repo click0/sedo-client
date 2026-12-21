@@ -21,6 +21,9 @@ import sedo.client as sc  # noqa: E402
 TOOL = str(TMP / "pkcs11-tool")
 MODULE = str(TMP / "PKCS11_EKeyAlmaz1C.module")
 Path(TOOL).write_bytes(b"")
+# The same with the literal that says "reads the PIN from the environment".
+NEW_TOOL = str(TMP / "pkcs11-tool-0.25")
+Path(NEW_TOOL).write_bytes(b"\x7fELF\0env:\0")
 Path(MODULE).write_bytes(b"")
 
 # ── text the real tool prints, and mutations of it ────────────────────────────
@@ -95,10 +98,11 @@ runs = st.fixed_dictionaries({
 
 class FakeRun:
     def __init__(self, script):
-        self.script, self.cmds = list(script), []
+        self.script, self.cmds, self.envs = list(script), [], []
 
-    def __call__(self, cmd, input=None, capture_output=True, timeout=None, check=False):
+    def __call__(self, cmd, input=None, capture_output=True, timeout=None, check=False, env=None):
         self.cmds.append(list(cmd))
+        self.envs.append(env)
         step = self.script.pop(0) if self.script else {"rc": 1, "stdout": b"", "stderr": b"", "file": None, "raise": None}
         if step["raise"] == "timeout":
             raise subprocess.TimeoutExpired(cmd, timeout, output=step["stdout"], stderr=step["stderr"])
@@ -113,13 +117,13 @@ ALLOWED = (RuntimeError, subprocess.SubprocessError)
 
 
 @settings(**SET)
-@given(st.lists(runs, max_size=5), st.one_of(st.none(), st.just("01")))
-def fuzz_signer(script, cert_id):
+@given(st.lists(runs, max_size=5), st.one_of(st.none(), st.just("01")), st.sampled_from([TOOL, NEW_TOOL]))
+def fuzz_signer(script, cert_id, tool):
     fake = FakeRun(script)
     old = osig.subprocess.run
     osig.subprocess.run = fake
     trap = trap_logs()
-    signer = osig.OpenSCSigner(module_path=MODULE, pkcs11_tool=TOOL, cert_id=cert_id)
+    signer = osig.OpenSCSigner(module_path=MODULE, pkcs11_tool=tool, cert_id=cert_id)
     try:
         signer.login(PIN)
         cert = signer.get_certificate()
@@ -144,6 +148,17 @@ def fuzz_signer(script, cert_id):
         finding("OpenSCSigner: PIN in the log", trap.text()[:300])
     if trap.broken:
         finding("OpenSCSigner: broken log call", trap.broken[0][:300])
+    # Where the PIN goes. A tool that reads it from the environment never gets
+    # it on the command line; an older one never gets "env:…", which it would
+    # send to the token as the PIN.
+    for cmd, env in zip(fake.cmds, fake.envs):
+        if "--login" not in cmd:
+            continue
+        given_pin = cmd[cmd.index("--pin") + 1]
+        if tool == NEW_TOOL and (PIN in " ".join(cmd) or (env or {}).get(given_pin[4:]) != PIN):
+            finding("the PIN is on the command line of a tool that can do without it", cmd[2:6])
+        if tool == TOOL and given_pin != PIN:
+            finding("an old pkcs11-tool is given env:… for a PIN: a spent attempt", cmd[2:6])
     # --id must be a hex CKA_ID, and --mechanism what was configured.
     for cmd in fake.cmds:
         if "--id" in cmd:

@@ -181,6 +181,11 @@ def _check_opensc(profile, module: str, rep: Report) -> None:
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
         rep.add(FAIL, f"pkcs11-tool --list-slots: {e}")
         return
+    if signer.pin_through_env():
+        rep.add(OK, "PIN піде до pkcs11-tool через змінну середовища, не командним рядком")
+    else:
+        rep.add(WARN, "PIN буде видно в списку процесів: цей pkcs11-tool не вміє брати його зі "
+                      "змінної (потрібен OpenSC 0.15 або новіший, сама утиліта, а не обгортка)")
     tokens = _token_slots(slots)
     if not tokens:
         rep.add(FAIL, "токен не видно (--list-slots без token label): підключений? SCardSvr запущений?")

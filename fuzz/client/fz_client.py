@@ -1,4 +1,5 @@
 """Fuzz sedo/client.py against a SEDO double that answers anything."""
+import base64
 import contextlib
 import io
 import os
@@ -267,6 +268,53 @@ def fuzz_authorize(reply_list):
             finding("authorize: PIN in an HTTP request", (url, kw))
     if b"" in signer.signed:
         finding("authorize signs an EMPTY challenge", [r.content for r in reply_list])
+    for data in signer.signed:
+        if len(data) > sc.MAX_CHALLENGE or data[:4] in (b"%PDF", b"PK\x03\x04") or _der(data):
+            finding("authorize signs a document instead of a one-time code", data[:80])
+
+
+def _der(data: bytes) -> bool:
+    """A whole ASN.1 SEQUENCE / SET: written apart from the client's own check."""
+    try:
+        tag, first, rest = data[0], data[1], data[2:]
+        if tag not in (0x30, 0x31):
+            return False
+        n = first & 0x7F if first & 0x80 else 0
+        size = int.from_bytes(rest[:n], "big") if n else first
+        return first != 0x80 and n <= 4 and len(rest) == n + size
+    except IndexError:
+        return False
+
+
+documents = st.one_of(
+    st.binary(max_size=40).map(lambda b: b"%PDF-1.7" + b), st.binary(max_size=40).map(lambda b: b"PK\x03\x04" + b),
+    st.binary(max_size=300).map(lambda b: b"\x31" + (bytes([len(b)]) if len(b) < 128 else
+                                                     b"\x82" + len(b).to_bytes(2, "big")) + b),
+    st.text(max_size=30).map(lambda t: f"<?xml version='1.0'?><наказ>{t}</наказ>".encode("utf-8", "replace")),
+    st.integers(1025, 4000).map(bytes))
+
+
+@settings(**{**SET, "max_examples": max(200, N // 4)})
+@given(st.one_of(documents.map(lambda d: (d, True)), st.binary(min_size=16, max_size=64).map(lambda d: (d, False))),
+       st.booleans())
+def fuzz_challenge(case, as_text):
+    """A document sent as the login challenge is not signed; a random nonce is."""
+    data, is_document = case
+    is_document = is_document or _der(data) or data[:4] in (b"%PDF", b"PK\x03\x04")
+    text = base64.b64encode(data).decode()
+    c = _client([response(302, b"", None), response(200, dumps({"nonce" if as_text else "challenge": text}).encode()),
+                 response(200, b'{"ok": true}')])
+    signer = Signer()
+    c.signers, c.profiles, c.signer = {"auth": signer, "sign": signer}, {"auth": None, "sign": None}, signer
+    try:
+        c.authorize(PIN)
+        accepted = True
+    except RuntimeError:
+        accepted = False
+    if is_document and signer.signed:
+        finding("a document sent as the challenge is signed", data[:60])
+    if not is_document and not (accepted and signer.signed == [data]) and not sc._is_markup(data):
+        finding("an ordinary nonce is refused", data)
 
 
 # ── a day of documents, some of which SEDO fails on ───────────────────────────
@@ -398,4 +446,4 @@ def fuzz_main(reply_list, with_since):
 
 if __name__ == "__main__":
     main("sedo/client.py", fuzz_safe_doc_id, fuzz_next_url, fuzz_fetch_inbox, fuzz_document_body,
-         fuzz_verify_accepted, fuzz_authorize, fuzz_download_all, fuzz_main)
+         fuzz_verify_accepted, fuzz_authorize, fuzz_challenge, fuzz_download_all, fuzz_main)
