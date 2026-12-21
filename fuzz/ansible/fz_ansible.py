@@ -152,7 +152,8 @@ def _profiles(i: int) -> dict:
                                    ("cert_id", .3, rnd.choice(["01", "0a2b"])), ("slot", .3, rnd.randrange(0, 3)),
                                    ("cert_index", .2, rnd.randrange(0, 3)), ("mechanism", .2, "0x80420031"),
                                    ("pin_env", .2, f"MY_PIN_{i}")):
-            if rnd.random() < odds:
+            # slot with the agent is a ConfigError, and rightly so: it has none.
+            if rnd.random() < odds and not (field == "slot" and prof["backend"] == "iit_agent"):
                 prof[field] = value
         keys[name] = prof
     names = list(keys)

@@ -147,7 +147,8 @@ class OpenSCSigner:
     def __init__(self, module_path: str,
                  mechanism: str = "0x80420031",
                  pkcs11_tool: Optional[str] = None,
-                 cert_id: Optional[str] = None):
+                 cert_id: Optional[str] = None,
+                 slot: Optional[int] = None):
         if pkcs11_tool is None:
             pkcs11_tool = self._find_tool()
         if not Path(pkcs11_tool).exists():
@@ -162,6 +163,9 @@ class OpenSCSigner:
         self._cert_id = cert_id
         self._cert_id_explicit = cert_id is not None
         self._pin: Optional[str] = None
+        # PKCS#11 slot id (what --list-slots shows in brackets); None = the
+        # first slot with a token, pkcs11-tool's own default.
+        self._slot = slot
 
         if not Path(module_path).exists():
             raise FileNotFoundError(f"PKCS#11 module not found: {module_path}")
@@ -186,8 +190,16 @@ class OpenSCSigner:
 
     def _run(self, args: list, input_data: Optional[bytes] = None,
              timeout: float = 30.0) -> subprocess.CompletedProcess:
-        """Виклик pkcs11-tool із прапором --module."""
-        cmd = [self._tool, "--module", self._module, *args]
+        """
+        Виклик pkcs11-tool із прапорами --module і, коли слот задано, --slot.
+
+        Без --slot pkcs11-tool бере перший слот із токеном: з двома токенами
+        PIN другого йшов на перший і витрачав його спробу.
+        """
+        cmd = [self._tool, "--module", self._module]
+        if self._slot is not None and "--list-slots" not in args:
+            cmd += ["--slot", str(self._slot)]
+        cmd += args
         safe_cmd = [("***" if i > 0 and cmd[i - 1] == "--pin" else a)
                     for i, a in enumerate(cmd)]
         log.debug("$ %s", " ".join(safe_cmd))
@@ -216,11 +228,19 @@ class OpenSCSigner:
     def list_slots(self) -> str:
         """Повертає сирий текст виводу --list-slots."""
         r = self._run(["--list-slots"])
+        if r.returncode != 0:
+            # An empty text with exit code 0 before, and --check asked whether
+            # the token is plugged in when the module had not loaded at all.
+            stderr = r.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"list-slots failed: {stderr}")
         return r.stdout.decode("utf-8", errors="replace")
 
     def list_mechanisms(self) -> list[str]:
         """Перелік підтримуваних механізмів."""
         r = self._run(["--list-mechanisms"])
+        if r.returncode != 0:
+            stderr = r.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"list-mechanisms failed: {stderr}")
         return r.stdout.decode("utf-8", errors="replace").splitlines()
 
     def sign_mechanism_ids(self) -> list[int]:
@@ -248,14 +268,18 @@ class OpenSCSigner:
 
     # ─── З PIN ──────────────────────────────────────────────
 
-    def login(self, pin: str) -> None:
+    def login(self, pin: str, slot: Optional[int] = None) -> None:
         """
         Зберігає PIN для наступних викликів (не робить SC_Login негайно).
 
         ⚠️ PIN передається у командному рядку pkcs11-tool — видимий іншим
         локальним користувачам через список процесів. Для багатокористувацьких
         Windows-воркерів використовуй backend=iit_agent.
+
+        ``slot`` — як у PyKCS11 backend-ів: слот саме для цього PIN.
         """
+        if slot is not None:
+            self._slot = slot
         self._pin = pin
 
     def list_objects(self) -> str:
@@ -384,12 +408,14 @@ class OpenSCSigner:
 
 def main():
     import argparse
-    from ._console import force_utf8_io, module_from_env, read_pin
+    from ._console import error_exit, force_utf8_io, module_from_env, read_pin, same_file
     force_utf8_io()
     parser = argparse.ArgumentParser(description="OpenSC pkcs11-tool wrapper")
     parser.add_argument("--module", help="PKCS#11 DLL (or $SEDO_MODULE)")
     parser.add_argument("--mechanism", default="0x80420031")
     parser.add_argument("--pkcs11-tool", help="Path to pkcs11-tool.exe")
+    parser.add_argument("--slot", type=lambda v: int(v, 0),
+                        help="PKCS#11 slot id, decimal or 0x… (default: the first with a token)")
     parser.add_argument("--list-slots", action="store_true")
     parser.add_argument("--list-mechanisms", action="store_true")
     parser.add_argument("--pin", help="Token PIN (or $SEDO_PIN, or the prompt)")
@@ -409,41 +435,46 @@ def main():
     if not args.module:
         parser.error("--module or $SEDO_MODULE is required")
 
-    signer = OpenSCSigner(
-        module_path=args.module,
-        mechanism=args.mechanism,
-        pkcs11_tool=args.pkcs11_tool,
-    )
+    with error_exit(OpenSCNotFound, OSError, RuntimeError, subprocess.SubprocessError):
+        signer = OpenSCSigner(
+            module_path=args.module,
+            mechanism=args.mechanism,
+            pkcs11_tool=args.pkcs11_tool,
+            slot=args.slot,
+        )
 
-    if args.list_slots:
-        print(signer.list_slots())
-    if args.list_mechanisms:
-        for line in signer.list_mechanisms():
-            print(f"  {line}")
+        if args.list_slots:
+            print(signer.list_slots())
+        if args.list_mechanisms:
+            for line in signer.list_mechanisms():
+                print(f"  {line}")
 
-    # B6: previously --list-objects/--get-cert/--sign silently did nothing
-    # without --pin. Prompt interactively (same as pkcs11_signer.main).
-    needs_pin = bool(args.list_objects or args.get_cert or args.sign)
-    if needs_pin:
-        # --pin → $SEDO_PIN → prompt; an empty answer exits with an error
-        # instead of silently skipping --sign/--get-cert with exit code 0.
-        args.pin = read_pin(args.pin)
-        signer.login(args.pin)
+        # B6: previously --list-objects/--get-cert/--sign silently did nothing
+        # without --pin. Prompt interactively (same as pkcs11_signer.main).
+        needs_pin = bool(args.list_objects or args.get_cert or args.sign)
+        if needs_pin:
+            # Before the PIN: a typo in the file name must not cost a login.
+            data = Path(args.sign).read_bytes() if args.sign else b""
+            if args.sign and args.output and same_file(args.sign, args.output):
+                parser.error("--output is the file to sign: the signature would replace it")
+            # --pin → $SEDO_PIN → prompt; an empty answer exits with an error
+            # instead of silently skipping --sign/--get-cert with exit code 0.
+            args.pin = read_pin(args.pin)
+            signer.login(args.pin)
 
-        if args.list_objects:
-            print(signer.list_objects())
+            if args.list_objects:
+                print(signer.list_objects())
 
-        if args.get_cert:
-            cert = signer.get_certificate()
-            Path("almaz-cert.der").write_bytes(cert)
-            print(f"✓ Cert: almaz-cert.der ({len(cert)} bytes)")
+            if args.get_cert:
+                cert = signer.get_certificate()
+                Path("almaz-cert.der").write_bytes(cert)
+                print(f"✓ Cert: almaz-cert.der ({len(cert)} bytes)")
 
-        if args.sign:
-            data = Path(args.sign).read_bytes()
-            sig = signer.sign(data)
-            out = args.output or args.sign + ".sig"
-            Path(out).write_bytes(sig)
-            print(f"✓ Signature: {out} ({len(sig)} bytes)")
+            if args.sign:
+                sig = signer.sign(data)
+                out = args.output or args.sign + ".sig"
+                Path(out).write_bytes(sig)
+                print(f"✓ Signature: {out} ({len(sig)} bytes)")
 
 
 if __name__ == "__main__":

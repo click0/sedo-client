@@ -20,6 +20,7 @@ pkcs11-tool тієї ж бітності, чи видно токен, який �
 
 import logging
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -133,9 +134,33 @@ def _pin_source(profile, is_auth_key: bool) -> tuple:
     return WARN, f"PIN: ні ${var}" + (f", ні ${PIN_ENV}" if is_auth_key else "") + " — буде інтерактивний запит"
 
 
+# "Slot 1 (0x625d34ac): <description>" and, indented under it, "token label : T":
+# a slot without the second line has no token in it.
+_SLOT_LINE_RE = re.compile(r"^Slot \d+ \((0x[0-9A-Fa-f]+)\)")
+
+
+def _token_slots(text: str) -> list:
+    """[(slot id or None, "token label … : T")] of the slots that hold a token."""
+    out, slot = [], None
+    for line in text.splitlines():
+        m = _SLOT_LINE_RE.match(line)
+        if m:
+            slot = int(m.group(1), 16)
+        elif "token label" in line:
+            out.append((slot, line.strip()))
+    return out
+
+
+def _several_tokens(ids, rep: Report) -> None:
+    """Two tokens and no ``slot``: the PIN goes to the first one, whichever that is."""
+    rep.add(WARN, f"видно {len(ids)} токени (слоти {', '.join(map(str, ids))}), а slot не задано: "
+                  "PIN піде на перший. Задайте slot у профілі, інакше чужий PIN "
+                  "витрачатиме спроби")
+
+
 def _check_opensc(profile, module: str, rep: Report) -> None:
     import subprocess
-    from .mechanism_ids import choose_sign_mechanism
+    from .mechanism_ids import DSTU4145_SIGN_MECHANISMS, choose_sign_mechanism
     from .opensc_signer import OpenSCNotFound, OpenSCSigner, parse_objects
     try:
         tool = OpenSCSigner._find_tool()
@@ -150,18 +175,31 @@ def _check_opensc(profile, module: str, rep: Report) -> None:
         rep.add(OK, f"pkcs11-tool: {tool} ({_bits(tool)})")
     try:
         signer = OpenSCSigner(module_path=module, pkcs11_tool=tool,
-                              mechanism=profile.mechanism or "0x80420031", cert_id=profile.cert_id)
+                              mechanism=profile.mechanism or "0x80420031", cert_id=profile.cert_id,
+                              slot=profile.slot)
         slots = signer.list_slots()
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
         rep.add(FAIL, f"pkcs11-tool --list-slots: {e}")
         return
-    tokens = [ln.strip() for ln in slots.splitlines() if "token label" in ln]
+    tokens = _token_slots(slots)
     if not tokens:
         rep.add(FAIL, "токен не видно (--list-slots без token label): підключений? SCardSvr запущений?")
         return
-    rep.add(OK, "токен: " + "; ".join(tokens))
+    if profile.slot is not None and profile.slot not in [slot for slot, _ in tokens]:
+        rep.add(FAIL, f"у слоті {profile.slot} токена немає; є: "
+                      + "; ".join(f"slot {slot}: {label}" for slot, label in tokens))
+        return
+    rep.add(OK, "токен: " + "; ".join(label for slot, label in tokens
+                                       if profile.slot in (None, slot)))
+    if profile.slot is None and len(tokens) > 1:
+        _several_tokens([slot for slot, _ in tokens], rep)
     try:
         ids = signer.sign_mechanism_ids()
+        # Vendor and DSTU ids only: pkcs11-tool lists the mechanisms it knows
+        # by name (ECDSA…), and those are not in ``ids``.
+        pinned = int(profile.mechanism, 16) if profile.mechanism else 0
+        if (pinned >= 0x80000000 or pinned in DSTU4145_SIGN_MECHANISMS) and pinned not in ids:
+            rep.add(FAIL, f"зафіксований механізм {profile.mechanism} токен не підтримує для підпису")
         mech = profile.mechanism or f"0x{choose_sign_mechanism(ids):08X}"
         rep.add(OK, f"механізм підпису: {mech}" + (" (зафіксовано в конфігу)" if profile.mechanism
                                                      else " (зі списку токена)"))
@@ -211,11 +249,17 @@ def _check_pykcs11(profile, module: str, rep: Report) -> None:
         rep.add(FAIL, f"PyKCS11 не завантажив модуль: {e}")
         return
     try:
-        try:
-            slot = resolve_slot(lib, profile.slot, "token")
-        except RuntimeError:
+        present = lib.getSlotList(tokenPresent=True)
+        if not present:
             rep.add(FAIL, "токен не видно (getSlotList(tokenPresent=True) порожній)")
             return
+        if profile.slot is not None and profile.slot not in present:
+            rep.add(FAIL, f"у слоті {profile.slot} токена немає; є в слотах "
+                          f"{', '.join(map(str, present))}")
+            return
+        slot = resolve_slot(lib, profile.slot, "token")
+        if profile.slot is None and len(present) > 1:
+            _several_tokens(present, rep)
         try:
             info = lib.getTokenInfo(slot)
             rep.add(OK, f"токен: slot {slot}, label={info.label.strip()!r}, "
@@ -253,6 +297,12 @@ def _check_pykcs11(profile, module: str, rep: Report) -> None:
                 unload()
             except Exception:
                 pass
+
+
+def _no_slots(profile, rep: Report) -> None:
+    """The login refuses a slot with the agent (IITAgentAdapter.login)."""
+    if profile.slot is not None:
+        rep.add(FAIL, f"slot = {profile.slot} задано, а агент ІІТ слотів не має")
 
 
 def _check_agent(profile, sedo_url: str, rep: Report) -> None:
@@ -299,12 +349,28 @@ def _check_agent(profile, sedo_url: str, rep: Report) -> None:
 
 def check_profile(profile, sedo_url: str, is_auth_key: bool, rep: Report) -> None:
     rep.add("", f"[{profile.name}] backend {profile.backend}")
+    # The PIN source does not depend on the token: a CKR_* error in the
+    # backend check hid it.
+    try:
+        _check_backend(profile, sedo_url, rep)
+    except Exception as e:
+        rep.add(FAIL, f"перевірка backend-а впала: {type(e).__name__}: {e}")
+    rep.add(*_pin_source(profile, is_auth_key))
+
+
+def _check_backend(profile, sedo_url: str, rep: Report) -> None:
     backend = profile.backend
     if backend == "iit_agent":
+        _no_slots(profile, rep)
         _check_agent(profile, sedo_url, rep)
     else:
         module, how = _module_for(profile)
-        if not module:
+        if not module and backend == "auto":
+            # No module anywhere: the run goes on to the agent.
+            rep.add(OK, "auto → модуля PKCS#11 немає, буде використано iit_agent")
+            _no_slots(profile, rep)
+            _check_agent(profile, sedo_url, rep)
+        elif not module:
             rep.add(FAIL, "модуль PKCS#11 не знайдено: задайте module у config_local.toml, "
                           "$SEDO_MODULE або $SEDO_MODULE_DIRS")
         elif not Path(module).is_file():
@@ -321,21 +387,31 @@ def check_profile(profile, sedo_url: str, is_auth_key: bool, rep: Report) -> Non
                     OpenSCSigner._find_tool()
                     backend = "opensc"
                 except OpenSCNotFound:
-                    backend = "pkcs11" if has_pykcs11 else "iit_agent"
+                    # Like the run: a module PyKCS11 cannot load is stepped over.
+                    mb = pe_bitness(module)
+                    fits = not mb or mb == python_bitness()
+                    backend = "pkcs11" if has_pykcs11 and fits else "iit_agent"
+                    if has_pykcs11 and not fits:
+                        rep.add(WARN, f"модуль {mb}-bit, а Python {python_bitness()}-bit: PyKCS11 його "
+                                      f"не завантажить (потрібен Python або OpenSC {mb}-bit)")
                 rep.add(OK, f"auto → буде використано {backend}")
             if backend == "opensc":
                 _check_opensc(profile, module, rep)
             elif backend in ("pkcs11", "virtual"):
                 if backend == "virtual":
-                    key = profile.key_file
-                    if key and not Path(key).is_file():
+                    from .client import SEDOClient
+                    key = profile.key_file or SEDOClient._find_key_file()
+                    if not key:
+                        rep.add(FAIL, "Key-6.dat не знайдено: задайте key_file у профілі "
+                                      "(або --key-file)")
+                    elif not Path(key).is_file():
                         rep.add(FAIL, f"key_file не існує: {key}")
-                    elif key:
+                    else:
                         rep.add(OK, f"key_file: {key}")
                 _check_pykcs11(profile, module, rep)
             elif backend == "iit_agent":
+                _no_slots(profile, rep)
                 _check_agent(profile, sedo_url, rep)
-    rep.add(*_pin_source(profile, is_auth_key))
 
 
 def run_checks(config) -> Report:

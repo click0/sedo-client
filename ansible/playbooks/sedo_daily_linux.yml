@@ -48,6 +48,14 @@
 
   vars:
     date_today: "{{ ansible_date_time.date }}"
+    # --since is yesterday, not today. Cron at 08:00 with --since today takes
+    # only what arrived between midnight and eight: everything later is
+    # "yesterday" the next morning, and no run would ever fetch it. A
+    # document that falls into two runs is simply downloaded twice. After
+    # days without a run: -e sedo_days_back=<days to catch up>.
+    fetch_since: >-
+      {{ '%Y-%m-%d' | strftime(((date_today ~ ' 12:00:00') | to_datetime).timestamp()
+                               - (sedo_days_back | default(1) | int) * 86400) }}
     client_path: "{{ sedo_client_path | default('/opt/sedo-client') }}"
     # Worker-local download dir; files are then fetched to the controller
     # under report_root/<host>/<date>/ (same layout as the Windows play).
@@ -235,7 +243,7 @@
                     '--module', virtual_module_win,
                     '--key-file', key_file_win,
                     '--fetch',
-                    '--since', date_today,
+                    '--since', fetch_since,
                     '--output', output_dir_win] }}
             stdin: >-
               {{ sedo_pins.keys() | list | zip(sedo_pins.values() | list) | map('join', '=') | join(newline) }}
@@ -260,13 +268,6 @@
               stderr: "{{ sedo_result.stderr | default('') }}"
           when: sedo_result.rc | default(-1) != 0
 
-        - name: Stop if the client failed
-          ansible.builtin.fail:
-            msg: >-
-              sedo-client exited with rc={{ sedo_result.rc | default('(did not start)') }}
-              — see diagnostics above
-          when: sedo_result.rc | default(-1) != 0
-
         - name: Find downloaded documents
           ansible.builtin.find:
             paths: "{{ output_dir }}"
@@ -281,6 +282,16 @@
             flat: true
           loop: "{{ downloaded.files }}"
           when: downloaded.files | length > 0
+
+        # Only after the fetch: the client also exits 1 when one document of many
+        # was not downloaded. The others are on the worker and must reach the
+        # controller and the verification; the run still ends in failure.
+        - name: Stop if the client failed
+          ansible.builtin.fail:
+            msg: >-
+              sedo-client exited with rc={{ sedo_result.rc | default('(did not start)') }}
+              — see diagnostics above
+          when: sedo_result.rc | default(-1) != 0
 
         - name: Mark the worker as done
           ansible.builtin.set_fact:

@@ -55,6 +55,25 @@ def _safe_doc_id(doc_id) -> str:
 _HTML_START_RE = re.compile(rb"^(?:\xef\xbb\xbf)?\s*<(?:!doctype\s+html|html|head|body)\b", re.I)
 
 
+class SessionExpired(ValueError):
+    """SEDO answers with its login page: nothing more can be fetched in this session."""
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """
+    ``data`` under ``path``, whole or not at all. A run stopped in the middle of
+    a write (disk full, the task killed) left a cut <id>.zip that looked like
+    a downloaded document until ua-sign-verify failed on it.
+    """
+    part = path.with_name(path.name + ".part")
+    try:
+        part.write_bytes(data)
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
 def _document_body(doc_id: str, r) -> bytes:
     """
     The body of a document export, or ValueError when it is plainly not a
@@ -73,8 +92,8 @@ def _document_body(doc_id: str, r) -> bytes:
     if "text/html" in ctype or _HTML_START_RE.match(body[:512]):
         history = getattr(r, "history", None)
         where = f" (redirected to {r.url})" if isinstance(history, list) and history else ""
-        raise ValueError(f"document {doc_id}: SEDO returned an HTML page instead of the "
-                         f"document{where}; the session has probably expired, nothing saved")
+        raise SessionExpired(f"document {doc_id}: SEDO returned an HTML page instead of the "
+                             f"document{where}; the session has probably expired, nothing saved")
     if not body.startswith(b"PK"):
         log.warning("document %s: response is not a ZIP (Content-Type %s), saved as is",
                     doc_id, ctype or "none")
@@ -119,9 +138,9 @@ def _verify_accepted(r) -> bool:
 
 # Re-exported for backwards compatibility; the implementation lives in
 # _console.py and is shared by every CLI entry point.
-from ._console import force_utf8_io, module_from_env  # noqa: E402
-from .config import (Config, ConfigError, KeyProfile, ROLES, load_config,  # noqa: E402
-                         redacted, resolve_profile_pin)
+from ._console import force_utf8_io, same_file  # noqa: E402
+from .config import (Config, ConfigError, KeyProfile, ROLES, check_sedo_url,  # noqa: E402
+                     check_since, load_config, redacted, resolve_profile_pin)
 
 
 __all__ = ["SEDOClient", "Signer", "SEDO_MOD_URL", "IITAgentAdapter",
@@ -144,6 +163,10 @@ _BACKENDS = ("auto", "opensc", "pkcs11", "virtual", "iit_agent")
 # A daily run asks for one day's inbox; far more pages than this is a server
 # that keeps answering "next", not a real backlog.
 INBOX_MAX_PAGES = 100
+
+# So many documents in a row with no answer at all: SEDO is unreachable, and
+# waiting out the timeout for each of the rest would take hours.
+MAX_OFFLINE_IN_A_ROW = 3
 
 
 def _origin(url: str) -> tuple:
@@ -222,12 +245,20 @@ class SEDOClient:
                 auth.key_file = key_file
             wanted = tuple(roles) if roles else ROLES
             built: dict = {}
-            for role in wanted:
-                profile = config.profile(role)
-                if profile.name not in built:
-                    built[profile.name] = self._build_signer(profile)
-                self.profiles[role] = profile
-                self.signers[role] = built[profile.name]
+            try:
+                for role in wanted:
+                    profile = config.profile(role)
+                    if profile.name not in built:
+                        built[profile.name] = self._build_signer(profile)
+                    self.profiles[role] = profile
+                    self.signers[role] = built[profile.name]
+            except BaseException:
+                # The second key's backend failed: the first one is built, its
+                # module (and the token mutex) loaded, and no caller has an
+                # object to close it with.
+                for signer in built.values():
+                    self._release(signer)
+                raise
         # The login key — kept as the plain attribute every caller used so far
         # (None when the auth role was not requested).
         self.signer: Signer = self.signers.get("auth")
@@ -240,9 +271,13 @@ class SEDOClient:
 
     def _build_signer(self, profile: KeyProfile) -> Signer:
         """Signer for one profile; the profile's extras ride along as keywords."""
+        # The PyKCS11 backends get the slot at login; pkcs11-tool needs it
+        # already for the mechanism list.
+        slot = profile.slot if profile.backend in ("opensc", "auto") else None
         extras = {k: v for k, v in (("cert_id", profile.cert_id),
                                     ("mechanism", profile.mechanism),
-                                    ("cert_index", profile.cert_index)) if v is not None}
+                                    ("cert_index", profile.cert_index),
+                                    ("slot", slot)) if v is not None}
         if extras:
             return self._pick_backend(profile.backend, profile.module, profile.key_file,
                                       **extras)
@@ -252,7 +287,8 @@ class SEDOClient:
                       key_file: Optional[str] = None, *,
                       cert_id: Optional[str] = None,
                       mechanism: Optional[str] = None,
-                      cert_index: Optional[int] = None) -> Signer:
+                      cert_index: Optional[int] = None,
+                      slot: Optional[int] = None) -> Signer:
         """
         Вибирає backend:
         - 'opensc'    — OpenSC pkcs11-tool.exe (найпростіший, рекомендовано)
@@ -272,19 +308,25 @@ class SEDOClient:
             try:
                 from .opensc_signer import OpenSCSigner
                 from .mechanism_ids import detect_dstu4145_mechanism
-                if module_path is None:
-                    raise ValueError("OpenSC backend requires --module path")
+                # The same search as the pkcs11 backend and --check: without
+                # it --check found the module and said OK, and the run ended
+                # in "OpenSC backend requires --module path" (backend opensc)
+                # or went on to the IIT agent (auto).
+                module = module_path
+                if module is None:
+                    from .pkcs11_signer import PKCS11Signer
+                    module = PKCS11Signer._find_module()
                 # The token's own mechanism list decides (no PIN needed);
                 # the module name is only the fallback. A live ST-338 showed
                 # why: Av337CryptokiD.dll exposes the IIT ids 0x80420031/32,
                 # not the 0x352 the name-based table assumed.
-                mech = f"0x{detect_dstu4145_mechanism(module_path):08X}"
-                signer = OpenSCSigner(module_path=module_path, mechanism=mech,
-                                      cert_id=cert_id)
+                mech = f"0x{detect_dstu4145_mechanism(module):08X}"
+                signer = OpenSCSigner(module_path=module, mechanism=mech,
+                                      cert_id=cert_id, slot=slot)
                 if mechanism:          # pinned in the profile: no discovery
                     mech = mechanism
                 else:
-                    mech = self._discover_opensc_mechanism(signer, module_path, mech)
+                    mech = self._discover_opensc_mechanism(signer, module, mech)
                 signer.set_mechanism(mech)
                 log.info("Backend: OpenSC pkcs11-tool (subprocess), mechanism %s",
                          mech)
@@ -380,7 +422,7 @@ class SEDOClient:
         name = profile.name if profile else "default"
         log.info("Logging in to token (%s key, profile %s)...", role, name)
         if profile is not None and profile.slot is not None:
-            signer.login(pin, slot=profile.slot)      # PyKCS11 backends only
+            signer.login(pin, slot=profile.slot)      # the agent refuses it, before the PIN
         else:
             signer.login(pin)
 
@@ -555,10 +597,23 @@ class SEDOClient:
                 # Python 3.11's decoder on JSON nested thousands deep; the
                 # message it carries says nothing about the inbox.
                 raise ValueError("Unexpected inbox response: JSON nested too deep") from None
+            except ValueError as e:
+                # Mostly the login page of an expired session, 200 text/html;
+                # the decoder's own text ("Expecting value: line 1") hid that.
+                raise ValueError("Unexpected inbox response: not JSON (HTML? the session "
+                                 f"has probably expired): {e}") from e
             if not isinstance(data, dict):
                 raise ValueError(f"Unexpected inbox response: {type(data).__name__}, "
                                  "expected an object with 'documents'")
-            batch = data.get("documents", [])
+            # {"error": "session expired"} with status 200, or a list under
+            # another key: both were "Документів: 0" and exit code 0, a daily
+            # run that reports success and never fetches anything.
+            if data.get("error"):
+                raise ValueError(f"SEDO refused the inbox request: {str(data['error'])[:200]}")
+            if "documents" not in data:
+                raise ValueError("Unexpected inbox response: no 'documents' key (keys: "
+                                 f"{', '.join(sorted(map(str, data))[:20]) or 'none'})")
+            batch = data["documents"]
             if not isinstance(batch, list):
                 raise ValueError(f"Unexpected 'documents' type: {type(batch).__name__}")
             for doc in batch:
@@ -623,11 +678,70 @@ class SEDOClient:
         r.raise_for_status()
         body = _document_body(doc_id, r)
         output = output_dir / f"{doc_id}.zip"
-        output.write_bytes(body)
+        _write_atomic(output, body)
         return output
+
+    def download_all(self, docs: list, output_dir: Path) -> int:
+        """
+        Every document of ``docs``; returns how many were NOT saved.
+
+        One document SEDO fails on (404, 500, an empty body, an id that cannot
+        be a file name) no longer stops the ones after it: the daily run asks
+        for a day only once or twice, so whatever came after the bad document
+        was never fetched. The run goes on, and the caller exits with an error.
+
+        Raises when going on is pointless: an expired session (SessionExpired,
+        HTTP 401), SEDO unreachable MAX_OFFLINE_IN_A_ROW times in a row, a
+        local error such as a full disk.
+        """
+        missed = offline = 0
+        for doc in docs:
+            doc_id = doc.get("id") if isinstance(doc, dict) else None
+            if doc_id is None or doc_id == "":
+                # Skipped with exit code 0 before: with the id under another
+                # key every document was, and the run still reported success.
+                if isinstance(doc, dict):
+                    log.warning("Document without id, skipping: %s", doc.get("title", doc))
+                else:
+                    log.warning("Document entry is not an object, skipping: %r", doc)
+                missed += 1
+                continue
+            try:
+                path = self.download_document(doc_id, output_dir)
+            except SessionExpired:
+                raise
+            except (requests.ConnectionError, requests.Timeout) as e:
+                missed, offline = missed + 1, offline + 1
+                log.error("✗ document %r: %s", doc_id, e)
+                if offline >= MAX_OFFLINE_IN_A_ROW:
+                    raise RuntimeError(f"SEDO does not answer: {offline} documents in a row "
+                                       "failed, stopping") from e
+            except (requests.RequestException, ValueError) as e:
+                if getattr(getattr(e, "response", None), "status_code", None) == 401:
+                    raise
+                missed, offline = missed + 1, 0
+                log.error("✗ document %r: %s", doc_id, e)
+            else:
+                offline = 0
+                print(f"  ✓ {path.name}")
+        return missed
 
     def __enter__(self):
         return self
+
+    @staticmethod
+    def _release(signer) -> Optional[Exception]:
+        """logout() + close() of one backend; the error instead of raising it."""
+        try:
+            try:
+                signer.logout()
+            finally:
+                close = getattr(signer, "close", None)
+                if callable(close):
+                    close()
+        except Exception as e:
+            return e
+        return None
 
     def close(self) -> None:
         """Log out, release every backend (DLL / agent connection), close HTTP."""
@@ -637,15 +751,8 @@ class SEDOClient:
                 distinct.append(signer)
         first_error = None
         for signer in distinct:
-            try:
-                try:
-                    signer.logout()
-                finally:
-                    close = getattr(signer, "close", None)
-                    if callable(close):
-                        close()
-            except Exception as e:  # keep closing the rest, re-raise the first
-                first_error = first_error or e
+            error = self._release(signer)        # keep closing the rest, re-raise the first
+            first_error = first_error or error
         self.session.close()
         if first_error is not None:
             raise first_error
@@ -669,7 +776,13 @@ class IITAgentAdapter:
         # index in EnumOwnCertificates (cert_index in the config).
         self._cert_index = cert_index
 
-    def login(self, pin: str):
+    def login(self, pin: str, slot: Optional[int] = None):
+        if slot is not None:
+            # "auto" with a slot ended up here: TypeError, "unexpected keyword
+            # argument 'slot'". Refused before the PIN: the agent would read
+            # the key from its first device, not from the slot asked for.
+            raise RuntimeError(f"slot = {slot} is set, but the IIT agent has no slots: set "
+                               "backend = \"opensc\" (or pkcs11), or remove slot")
         self._c.initialize()
         devices = self._c.enum_key_media_devices()
         if not devices:
@@ -755,11 +868,15 @@ def _build_parser():
     import argparse
 
     parser = argparse.ArgumentParser(description="SEDO ЗСУ automation")
-    parser.add_argument("--url", default=SEDO_MOD_URL,
-                        help=f"СЕДО URL (default: {SEDO_MOD_URL})")
-    parser.add_argument("--backend", default="auto",
+    # No defaults here for what the config can set: with default=SEDO_MOD_URL
+    # and "auto" an explicit --url https://sedo.mod.gov.ua or --backend auto
+    # could not be told from "not given", and the config silently won.
+    parser.add_argument("--url",
+                        help=f"СЕДО URL (default: [sedo].url or {SEDO_MOD_URL})")
+    parser.add_argument("--backend", default=None,
                         choices=list(_BACKENDS),
-                        help="Signing backend")
+                        help="Signing backend of the login key (default: from the "
+                             "config, else auto)")
     parser.add_argument("--module", help="Path to PKCS#11 module DLL (or $SEDO_MODULE; "
                                          "auto-discovery also searches $SEDO_MODULE_DIRS)")
     parser.add_argument("--key-file",
@@ -802,6 +919,66 @@ def _pin_or_exit(profile, argv_pin, allow_generic_env: bool) -> str:
         sys.exit(2)
 
 
+def _apply_flags(config: Config, args) -> None:
+    """
+    Command-line flags over the merged config, once, for every mode.
+
+    --check and --sign-file never saw them: `--check --module X` checked the
+    config's module, and `--sign-file F --backend opensc --module X` signed
+    with whatever "auto" found, both without a word. The key flags describe
+    the login key (the ``auth`` profile), as they always did.
+    """
+    auth = config.profile("auth")
+    if args.backend:
+        auth.backend = args.backend
+    if args.module:
+        auth.module = args.module
+    if args.key_file:
+        auth.key_file = args.key_file
+    if args.url is not None:
+        config.sedo_url = check_sedo_url(args.url, "--url")
+    if args.output:
+        config.output = args.output
+    if args.since is not None:
+        config.since = check_since(args.since, "--since")
+
+
+def _sign_file(args, config: Config) -> None:
+    """--sign-file: the document key alone, no SEDO, no auth login."""
+    auth, sign = config.profile("auth"), config.profile("sign")
+    same_key = auth.name == sign.name
+    source = Path(args.sign_file)
+    out = Path(args.signature_out or args.sign_file + ".sig")
+    # Before the PIN: a typo in the file name cost a login to the token first.
+    try:
+        data = source.read_bytes()
+    except OSError as e:
+        log.error("❌ %s", e)
+        sys.exit(1)
+    if same_file(source, out):
+        log.error("❌ --signature-out is the document itself (%s): the signature would "
+                  "replace it", source)
+        sys.exit(2)
+    if not same_key and (args.backend or args.module or args.key_file):
+        log.warning("--backend / --module / --key-file describe the login key (%s); the "
+                    "document is signed with the profile %s from the config",
+                    auth.name, sign.name)
+    # The generic SEDO_PIN is the login key's PIN — it reaches this key only
+    # when it IS that key.
+    pin = _pin_or_exit(sign, args.pin, allow_generic_env=same_key)
+    try:
+        with SEDOClient(sedo_url=config.sedo_url, config=config, roles=("sign",)) as sedo:
+            sedo.login("sign", pin)
+            signature = sedo.sign_document(data)
+            _write_atomic(out, signature)
+            fmt = getattr(sedo.signers["sign"], "signature_format", "?")
+            print(f"✓ Signature: {out} ({len(signature)} bytes, {fmt}, "
+                  f"profile {sign.name})")
+    except Exception as e:
+        log.error("❌ %s", e)
+        sys.exit(1)
+
+
 def main():
     force_utf8_io()
 
@@ -814,6 +991,7 @@ def main():
 
     try:
         config = load_config(local_path=args.config)
+        _apply_flags(config, args)
     except ConfigError as e:
         log.error("❌ config: %s", e)
         sys.exit(2)
@@ -829,61 +1007,42 @@ def main():
         print(report.render())
         sys.exit(0 if report.ok else 1)
 
-    auth_profile = config.profile("auth")
-    sign_profile = config.profile("sign")
-    same_key = auth_profile.name == sign_profile.name
-    url = args.url if args.url != SEDO_MOD_URL else config.sedo_url
-    output_dir = Path(args.output or config.output)
-    since = args.since or config.since
-
     if args.sign_file:
-        # The document key alone: no SEDO, no auth login. The generic SEDO_PIN
-        # is the login key's PIN — it reaches this key only when it IS that key.
-        pin = _pin_or_exit(sign_profile, args.pin, allow_generic_env=same_key)
-        try:
-            with SEDOClient(sedo_url=url, config=config, roles=("sign",)) as sedo:
-                sedo.login("sign", pin)
-                data = Path(args.sign_file).read_bytes()
-                signature = sedo.sign_document(data)
-                out = Path(args.signature_out or args.sign_file + ".sig")
-                out.write_bytes(signature)
-                fmt = getattr(sedo.signers["sign"], "signature_format", "?")
-                print(f"✓ Signature: {out} ({len(signature)} bytes, {fmt}, "
-                      f"profile {sign_profile.name})")
-        except Exception as e:
-            log.error("❌ %s", e)
-            sys.exit(1)
+        _sign_file(args, config)
         return
+
+    output_dir = Path(config.output)
+    if args.fetch:
+        # Before the PIN: --output that is a file, or a read-only place, was a
+        # traceback after the login.
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.error("❌ --output: %s", e)
+            sys.exit(1)
 
     # PIN precedence: --pin (argv, least safe) → $SEDO_PIN_<PROFILE> → SEDO_PIN
     # → pin_file → prompt. An empty PIN exits here instead of costing an attempt.
-    args.pin = _pin_or_exit(auth_profile, args.pin, allow_generic_env=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    args.pin = _pin_or_exit(config.profile("auth"), args.pin, allow_generic_env=True)
 
+    missed = total = 0
     try:
-        with SEDOClient(sedo_url=url, backend=args.backend,
-                        module_path=module_from_env(args.module),
-                        key_file=args.key_file, config=config) as sedo:
+        with SEDOClient(sedo_url=config.sedo_url, config=config) as sedo:
             sedo.authorize(args.pin)
             print("✓ Авторизація успішна")
 
             if args.fetch:
-                docs = sedo.fetch_inbox(since=since)
+                docs = sedo.fetch_inbox(since=config.since)
                 print(f"📄 Документів: {len(docs)}")
-                for doc in docs:
-                    if not isinstance(doc, dict):
-                        log.warning("Document entry is not an object, "
-                                    "skipping: %r", doc)
-                        continue
-                    doc_id = doc.get("id")
-                    if not doc_id:
-                        log.warning("Document without id, skipping: %s",
-                                    doc.get("title", doc))
-                        continue
-                    path = sedo.download_document(doc_id, output_dir)
-                    print(f"  ✓ {path.name}")
+                total = len(docs)
+                missed = sedo.download_all(docs, output_dir)
     except Exception as e:
         log.error("❌ %s", e)
+        sys.exit(1)
+    if missed:
+        # On stdout too: the Telegram report reads the counts from there.
+        print(f"⚠ Не завантажено: {missed} з {total}")
+        log.error("❌ %d of %d document(s) not downloaded, see above", missed, total)
         sys.exit(1)
 
 

@@ -158,15 +158,20 @@ class LogTrap(logging.Handler):
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.lines = []
+        self.broken = []          # log calls whose arguments do not fit the format
 
     def emit(self, record):
         try:
             self.lines.append(record.getMessage())
         except Exception as e:                      # a broken log call is a finding too
-            self.lines.append(f"<<LOGGING ERROR {type(e).__name__}: {e} | {record.msg!r} {record.args!r}>>")
+            # A list of its own, not a marker in the text: Hypothesis harvests
+            # string constants from the source, and the marker came back as
+            # the output of pkcs11-tool.
+            self.broken.append(f"{type(e).__name__}: {e} | {record.msg!r} {record.args!r}")
 
     def text(self) -> str:
-        return "\n".join(self.lines)
+        # The broken calls too: the real handler prints their arguments to stderr.
+        return "\n".join(self.lines + self.broken)
 
 
 def trap_logs() -> LogTrap:

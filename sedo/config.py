@@ -32,6 +32,7 @@ PIN у файлах не зберігається: профіль лише ка�
 import codecs
 import copy
 import dataclasses
+import datetime
 import logging
 import os
 import re
@@ -41,12 +42,14 @@ import tomllib
 import unicodedata
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "Config", "KeyProfile", "ConfigError", "load_config", "default_config",
     "default_config_dir", "user_config_dir", "resolve_profile_pin", "redacted",
+    "check_sedo_url", "check_since",
     "CONFIG_BASE", "CONFIG_LOCAL", "CONFIG_ENV", "ROLES", "BACKENDS",
 ]
 
@@ -74,6 +77,7 @@ _TOP_KEYS = {"sedo", "keys", "roles"}
 # cert_id = "01\n" passed and went to pkcs11-tool as --id.
 _HEX_ID_RE = re.compile(r"(?:[0-9A-Fa-f]{2})+")
 _MECH_RE = re.compile(r"0x[0-9A-Fa-f]{1,8}")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class ConfigError(ValueError):
@@ -242,15 +246,61 @@ def _validate_raw(data: dict, source: str, is_local: bool) -> None:
                               f"[keys.<name>] profile, in quotes")
 
 
+def check_sedo_url(url, where: str) -> str:
+    """
+    The SEDO address without a trailing slash, or ConfigError.
+
+    A value without a scheme ("sedo.mod.gov.ua") failed only after the login
+    to the token, as "No scheme supplied" inside "All auth flows failed". And
+    http:// was accepted: the signature, the certificate and the session cookie
+    would have gone out unencrypted. Plain HTTP is for a loopback test server.
+    """
+    text = str(url).strip().rstrip("/")
+    try:
+        parts = urlsplit(text)
+        host = parts.hostname
+        parts.port                      # "host:abc" raises here
+    except ValueError as e:
+        raise ConfigError(f"{where} is not a valid URL: {e}") from None
+    if parts.scheme.lower() not in ("https", "http") or not host:
+        raise ConfigError(f"{where} must look like \"https://sedo.mod.gov.ua\"")
+    if "@" in parts.netloc:
+        raise ConfigError(f"{where} must not hold a user name or a password")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{where} must be an address without ?… and #…")
+    if parts.scheme.lower() == "http":
+        from .iit_client import _is_loopback
+        if not _is_loopback(host):
+            raise ConfigError(f"{where} must use https:// (plain http only for a test "
+                              "server on this machine)")
+    return text
+
+
+def check_since(value, where: str) -> str:
+    """
+    A real YYYY-MM-DD date, or ConfigError. Anything else went to the server
+    as it was, and what a server does with a filter it cannot read is either
+    the whole inbox or nothing at all, both without an error.
+    """
+    text = str(value)
+    if _DATE_RE.fullmatch(text):
+        try:
+            datetime.date.fromisoformat(text)
+            return text
+        except ValueError:
+            pass
+    raise ConfigError(f"{where} must be a date like 2026-01-31, not {text!r}")
+
+
 def _build(merged: dict, sources: list, roles_from_local: bool = False) -> Config:
     cfg = default_config()
     cfg.sources = sources
     sedo = merged.get("sedo", {})
-    cfg.sedo_url = str(sedo.get("url", cfg.sedo_url)).rstrip("/")
+    cfg.sedo_url = check_sedo_url(sedo.get("url", cfg.sedo_url), "[sedo].url")
     cfg.output = str(sedo.get("output", cfg.output))
     cfg.since = sedo.get("since")
     if cfg.since is not None:
-        cfg.since = str(cfg.since)
+        cfg.since = check_since(cfg.since, "[sedo].since")
 
     keys = merged.get("keys", {})
     if keys:
@@ -264,6 +314,9 @@ def _build(merged: dict, sources: list, roles_from_local: bool = False) -> Confi
             raise ConfigError(f"{where}.backend = {p.backend!r}; expected one of {', '.join(BACKENDS)}")
         if p.slot is not None and (isinstance(p.slot, bool) or not isinstance(p.slot, int) or p.slot < 0):
             raise ConfigError(f"{where}.slot must be a non-negative integer")
+        if p.slot is not None and p.backend == "iit_agent":
+            raise ConfigError(f"{where}.slot is for the PKCS#11 backends; the agent has no slots "
+                              "(remove it, or set backend = \"opensc\")")
         if p.cert_index is not None and (isinstance(p.cert_index, bool)
                                          or not isinstance(p.cert_index, int) or p.cert_index < 0):
             raise ConfigError(f"{where}.cert_index must be a non-negative integer")

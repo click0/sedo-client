@@ -40,8 +40,9 @@ class FakeSigner:
 
 class TestPickBackend:
     def test_explicit_opensc_requires_module(self):
-        """opensc backend raises if --module not given."""
-        with pytest.raises(ValueError, match="--module"):
+        """No --module and none in the known places: the error says where to put it."""
+        with patch("sedo.pkcs11_signer.PKCS11Signer.DEFAULT_MODULE_PATHS", []), \
+             pytest.raises(FileNotFoundError, match="--module"):
             SEDOClient(backend="opensc", module_path=None)
 
     def test_auto_returns_signer(self):

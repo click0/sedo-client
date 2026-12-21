@@ -82,7 +82,7 @@ class TestCLIs:
         monkeypatch.setattr(sys, "argv", ["sedo-client", "--pin", "1"])
         with patch("sedo.client.SEDOClient") as cls:
             main()
-        assert cls.call_args.kwargs["module_path"] == r"C:\x\Av337CryptokiD.dll"
+        assert cls.call_args.kwargs["config"].profile("auth").module == r"C:\x\Av337CryptokiD.dll"
 
     def test_opensc_cli_accepts_env_module(self, monkeypatch):
         from sedo.opensc_signer import main
